@@ -1,4 +1,13 @@
 build/
 materials/openmoji-cache/
+materials/noto-cache/
+materials/flat-icons/ostrich-pose-*.png
 .superpowers/
 firmware/cardputer_abc/out/
+firmware/cardputer_abc/*_merged.bin
+# 缓存 / 生成物 / OS 垃圾
+__pycache__/
+*.pyc
+.DS_Store
+suno/out/
+audio/

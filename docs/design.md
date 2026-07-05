@@ -38,8 +38,8 @@
 | 决策 | 选择 | 原因 / 放弃了什么 |
 |---|---|---|
 | 平台 | **Arduino (C++)** | 拍板直接走 B。UiFlow2 对 Adv 的 ES8311+SD 音频链无已验证案例(2025-10 新机);Arduino 路线有现成跑通项目佐证 |
-| 音频播放 | **WAV 整文件载入 PSRAM + M5Unified `Speaker.playWav()`** | 放弃 ESP8266Audio MP3 流式方案:它要求锁 1.9.7(2.x 与 ESP-IDF5 不兼容)+ 自写 AudioOutput 类。Adv 有 8MB PSRAM,4MB 缓冲足够 30s+ WAV(24kHz mono ≈ 1.5MB);playWav 是 M5Unified 原生 API,打断(`stop()`)和双通道混音都是白送的 |
-| 加载方式 | **分块异步加载(64KB/loop)** | 同步读 1.5MB 约 1s 会卡键盘;分块读期间键盘/屏幕动画照常响应 |
+| 音频播放 | **从 SD 流式播放(内部 RAM 小缓冲 + `Speaker.playRaw`)** | ⚠️ 原定"WAV 整文件载入 PSRAM + `playWav()`",上机才发现**此板无 PSRAM**(见 line 49),已废弃改流式:3×8KB 内部 RAM 缓冲轮替、边读 SD 边喂。仍放弃 ESP8266Audio(要锁 1.9.7+自写 AudioOutput);`stop()` 打断 + 双通道混音 M5Unified 原生白送 |
+| 加载方式 | **流式(3×8KB 内部 RAM 缓冲轮替,队列深度 2)** | 无 PSRAM,不整块载入;边读 SD 边喂,小缓冲轮替,键盘/屏幕动画照常响应(原"整块 64KB/loop 异步加载"随 PSRAM 方案一起废弃) |
 | 段结构 | **目录内 .wav 文件名排序连播**(v0.2,替代 v0.1 的写死 4 段) | 确认内容包是核心概念后,固件不该知道"name/phonics/words/jingle"这些语义——加段/减段/换包全靠文件,零代码改动 |
 | 包选择 | **`/packs/active.txt` 写包名** | 放弃按键切包:娃会乱按误切;家长插电脑改一行文字足够。后续真要按键切再说(YAGNI) |
 
@@ -53,18 +53,37 @@
 - 键盘 API:`Keyboard.isChange()` / `isPressed()` / `keysState()` → `.word`(字符列表)/`.enter`/`.del`(官方文档核实)
 - **键盘映射真相(2026-06-13 查 M5Cardputer 库源码核实,解决"方向键不工作")**:ADV 用 **TCA8418** 矩阵控制器(原版 Cardputer 是直连 GPIO),库按 `M5.getBoard()==board_M5CardputerADV` 自动选 reader,但**两板共用同一张 `_key_value_map`**。关键:**`Fn` 不重映射任何键,只是把 `keysState().fn` 置 true**——`Fn+;` 得到的是 `fn=true` + `word=[';']`,base 字符照常进缓冲。所以原"Fn+方向键 seek"理论上该触发,之前不工作八成是 Fn 在 ADV 上检测/键位差异。**对策:方向用普通 `,`(◀)`/`(▶)键、不要 Fn**(普通 ASCII 键必进 word,零依赖);设置入口用 `fn`+`del` 两个**布尔 flag**(库直接给,不经 `_key_value_map` 的位置假设,板无关最稳)。`M5Cardputer.update()` 每帧刷 keysState,组合键可逐帧轮询
 - 方向键丝印:`;`▲ `.`▼ `,`◀ `/`▶(home/底排),本固件只用左右两枚 `,` `/`
-- **编译已验证(2026-06-12,arduino-cli)**:FQBN `m5stack:esp32:m5stack_cardputer:PSRAM=opi`,板包 m5stack:esp32 **3.3.7**(M5Stack 官方 index),库 M5Cardputer 1.1.1 / M5Unified 0.2.17 / M5GFX 0.2.22。Sketch 622KB(47% of 1.2MB APP 分区),编译零警告级错误
-- M5Stack 板包(含 3.3.7)**没有 Cardputer-Adv 专属板定义**,用原版 `m5stack_cardputer` 板定义编译;差异:原版 StampS3 无 PSRAM,板定义 PSRAM 默认 Disabled,**必须手动加 `PSRAM=opi`**(Adv 是 8MB OPI PSRAM),Flash 参数(QIO 80MHz / 4MB 默认分区)两者通用
+- **编译已验证(arduino-cli)**:FQBN `m5stack:esp32:m5stack_cardputer:PSRAM=disabled,PartitionScheme=huge_app,USBMode=default,UploadMode=cdc`,板包 m5stack:esp32 **3.3.7**(M5Stack 官方 index),库 M5Cardputer 1.1.1 / M5Unified 0.2.17 / M5GFX 0.2.22。**`huge_app`(3MB app)= 为容纳 WiFi 库(NTP 墙钟),WiFi 版 1.64MB/52%;默认 1.2MB 装不下 WiFi。**
+- **⚠️ PSRAM 校正(2026-06-19)**:此板 **无 PSRAM**(line 48-49 实测 `chip is not connected` 证实),固件也不用 PSRAM(SD 流式播放),故 FQBN 用 **`PSRAM=disabled`**(板默认)。早先误写 `PSRAM=opi` + "Adv 是 8MB OPI PSRAM" 是错的——会让 bootloader 白试 OPI 初始化失败报错(boot 照样过,但脏)。已改正。
+- M5Stack 板包(含 3.3.7)**没有 Cardputer-Adv 专属板定义**,用原版 `m5stack_cardputer` 板定义编译(原版 StampS3 同样无 PSRAM,默认 `PSRAM=disabled` 正合适);Flash 参数(QIO 80MHz / 4MB 默认分区)两板通用
 - 编译期坑(已修):`#include <SD.h>` 必须在 `<M5Cardputer.h>` **之前**——M5GFX 的 `drawJpgFile(SDFS&, ...)` 所需 `DataWrapperT<fs::SDFS>` 特化由 `#if defined(_SD_H_)` 守卫,include 顺序反了会报 "abstract class" 编译错
 
 ## 固件状态机
 
 ```
-IDLE ──字母键──> 扫描字母目录.wav列表 → LOADING(分块读 SD→PSRAM) ──读完──> PLAYING ──播完──> GAP(350ms) ──> 下一段 LOADING
+IDLE ──字母键──> 扫描字母目录.wav列表 → 打开流(SD 流式,内部 RAM 小缓冲) ──> PLAYING ──播完──> GAP(350ms) ──> 下一段
   ^                                                                                  └─全部段播完──> IDLE(屏幕留在该字母继续闪)
   └────────────── 任意时刻新字母键:Speaker.stop() → 重置到新字母 ──────────────────────────┘
 非字母键:任意状态下 ding.wav 走通道 1,与通道 0 混音,互不打断
 ```
+
+## 模式(2026-06-19,v0.9)
+
+顶层「模式」概念(设置菜单第 5 行,存 NVS `playmode`),与内容包正交(模式=怎么播,包=播什么音色)。命名抽象自"一次按给你多少":完整=一次全给,逐个=每按一个、循环。游戏=机器出题(待开发,占枚举位 `PM_GAME` 暂不进切换)。实现上跟画风 A/B、动效开关同套路。
+
+| 模式 | EN | 行为 | 典型用法 |
+|---|---|---|---|
+| **完整**(`PM_FULL`,默认) | Full | 按字母 → 顺序播完该字母目录全部 `.wav`(GAP 350ms 串接) | 歌曲包(1 段=整歌)、教学包想一次听全 |
+| **逐个**(`PM_STEP`,简单信息版) | Step | 按字母 → 只播第 1 段;**同键再按** → 下一段环绕(名→音→词1→词2→词3→名);**换字母/单段包** → 从头 | 教学原子包(`us-teach`/`us-azure`):同键每按一下出一个元素,每次不同 |
+| **游戏**(`PM_GAME`,待开发) | Game | 机器出题、娃按键应答(多难度:听字母按键 / 听单词 / 拼写 / 补缺) | 远期;枚举已占位,实现后加进切换循环 |
+
+**实现复用现成原语**(改动极局部):`startLetter()`=重置 segIdx 到 0;`navSeg(±1)`=段内环绕播放(原为数字音乐手动跳)。
+- 字母键派发:`playMode==PM_STEP && 同字母 && segs>1` → `navSeg(+1)`,否则 `startLetter`(`handleKeys`)
+- 段尾自动前进(ST_GAP):逐个分支(仅对 A-Z 字母,数字音乐播放器不受影响仍按完整顺序连播)→ 不前进,`cycleHold=true` 停在当前字母候命
+- `cycleHold` 待机:保留大字母闪动等同键续播,**不进歌曲合影**;超 `screenOffMs` 仍熄背光
+- 编译验证(2026-06-19,arduino-cli `PSRAM=disabled,USBMode=default,UploadMode=cdc`):~1.07MB(85% flash)/ 24% RAM,零错误
+
+> 占位音频:`us-teach`(edge-tts 免费占位,130 原子)已就绪测流程;拿到 Azure key 后 `make_tts.py --all` 出 `us-azure` drop-in 换好音(结构/格式完全一致)。详见 `pronunciation-tts-approaches.md`。
 
 ## SD 卡布局
 

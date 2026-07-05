@@ -24,6 +24,9 @@
 #include "src/libhelix-mp3/mp3dec.h"     // 数字音频:卡根 /audio/<n>/ 直接放 mp3,helix 解码
 #include <USB.h>                         // U 盘模式:把 SD 暴露给电脑当移动盘(需 USBMode=default 编译)
 #include <USBMSC.h>
+#include <WiFi.h>                        // NTP 墙钟:仅当 SD 有 /wifi.txt 才连网(需 huge_app 分区容纳 WiFi 库)
+#include <time.h>
+#include <esp_sleep.h>                   // 睡眠:light_sleep(200ms 轮询)+ deep_sleep(15min 后彻底断)
 
 #define SD_SPI_SCK_PIN  40
 #define SD_SPI_MISO_PIN 39
@@ -37,9 +40,22 @@ static const uint32_t WRITE_MS      = 2000;   // 每个字母一笔笔写出来�
 static const uint32_t ANIM_MS       = 40;     // 动画帧间隔(~25fps)
 static const uint32_t IDLE_FRAME_MS = 1200;   // 待机屏换色
 static const uint32_t SETTLE_MS     = 8000;   // 结束后合影停留时长
-// 熄屏时长可在设置里调,存 NVS;0=永不熄。预设档位见 SCROFF_PRESETS
+// 熄屏时长 = 「不在播放」时的空闲熄屏(默认 30s)。存 NVS 的 scroff;0=永不熄。
+// 「播放中」用单独档 SCROFF_PLAY_MS(默认 3min):娃常听着不动、屏亮几分钟太耗电 → 亮 3min 后熄背光,音继续放(护眼)。
 static const uint32_t SCROFF_PRESETS[] = {30000, 60000, 120000, 300000, 0};
 static const int      SCROFF_N = sizeof(SCROFF_PRESETS) / sizeof(SCROFF_PRESETS[0]);
+static const uint32_t SCROFF_PLAY_MS  = 180000;   // 播放时熄屏阈值(锚:最后按键),不停音
+// 睡眠:三档阶梯节能。锚点都用「最后一次按键」。
+//   30s/3min:见 screenOffMs / SCROFF_PLAY_MS,仅熄背光,不影响音频/CPU。
+//   熄屏后 → light sleep(200ms 轮询,不播时才睡,音频/键盘/屏亮 都能瞬回);播放期间不进 light sleep。
+//   最后按键 15min 后 → deep sleep(µA,近似关机)。播放中同样到点停音入深睡;唤醒 = 按电源键复位。
+static const uint32_t DEEP_SLEEP_MS  = 900000;    // 最后按键 15min 后进 deep sleep
+// 低电保护(拔线状态):平滑电压 < WARN → 底部持续横幅提示;缓冲 GRACE 或跌破 CRIT → 主动 deep sleep 自保,
+// 防电池深度过放(2.9V 已经历过一次,保护板锁死+充不进的连锁灾难,见 docs/charging-detection-diagnosis.md)。
+static const int      LOWBATT_WARN_MV  = 3450;    // ~10%:开始提示
+static const int      LOWBATT_CRIT_MV  = 3250;    // ~3%:立即关机(不等缓冲)
+static const uint32_t LOWBATT_GRACE_MS = 120000;  // 提示后缓冲 2min 再强制关
+static const uint32_t LIGHT_SLEEP_US = 200 * 1000; // light sleep 每次 200ms,唤醒 → 检键盘 → 再睡
 static const uint32_t FINALE_STEP_MS = 700;   // 合影逐格入镜:无重音时的兜底间隔(踩拍优先)
 static const uint32_t FINALE_MIN_MS  = 200;   // 两格入镜最小间隔(防一串快重音连开)
 static const uint32_t IMG_MIN_MS    = 650;    // 图片最小停留(防重音抖动)
@@ -61,6 +77,7 @@ enum State : uint8_t { ST_IDLE, ST_PLAYING, ST_GAP, ST_PAUSED, ST_SETTINGS };
 State    state       = ST_IDLE;
 State    pausedFrom  = ST_PLAYING;
 String   packRoot    = "/packs/default";
+String   packsBase   = "/packs";          // 内容包基址:boot 时若 APP_DIR/packs 存在则用它,否则回退 /packs(兼容老卡)
 char     curLetter   = 0;
 std::vector<String> segs;
 size_t   segIdx      = 0;
@@ -108,13 +125,41 @@ uint32_t finaleLastReveal = 0;   // 上一格入镜的时刻(踩拍/兜底节流
 uint32_t volOverlayUntil = 0;
 uint8_t  curBright   = BRIGHT_ON;
 uint32_t lastInteract = 0;       // 最近一次按键/进待机的时刻(熄屏倒计时基准)
-uint32_t screenOffMs = 60000;    // 当前熄屏时长(从 NVS 载入,设置里可调;0=永不熄)
+uint32_t screenOffMs = 30000;    // 「不在播放」时的空闲熄屏时长(NVS scroff,设置里可调;0=永不熄)
 Preferences prefs;
 bool     animFx      = true;     // 图片/字母动效开关(设置里 M 切,存 NVS);关=静态不跳不脉动
 char     imgStyle    = 'A';      // 画风(设置里 S 切,存 NVS):'A'=像素 / 'B'=flat;图片在 <字母>/<style>/ 下
+enum { PM_FULL = 0, PM_STEP = 1, PM_GAME = 2 };   // 模式:完整(一次播完)/逐个(同键逐段循环)/游戏(待开发,占枚举位暂不进切换)
+uint8_t  playMode    = PM_FULL;  // 当前模式(设置里切,存 NVS "playmode"):完整=顺序播完该字母全部段;逐个=按字母只播1段、同键再按下一段环绕、换键归位(简单信息版);游戏=未实现
+bool     cycleHold   = false;    // 单步模式:某段播完后停在当前字母候命(屏幕保留大字母闪动,不进歌曲合影,不清 curLetter 以便同键续播)
+// ---- 使用数据记录 + WiFi 预置:本应用 SD 数据统一收进 APP_DIR(不污染卡根,跟别的固件分得清)----
+// 注:/packs /audio 是已有的用户内容,暂不动(挪了破坏现有卡);只把本次新增的日志/wifi 收进来。改名只需改这一行。
+static const char* APP_DIR = "/cardputer-abc";
+File     logFile;                          // 全程追加打开(APP_DIR/log.jsonl)
+uint32_t bootCount   = 0;                  // 开机计数(NVS "bootn"),每条日志的 boot 字段
+bool     haveWall    = false;              // 墙钟是否已 NTP 同步
+static const time_t WALL_MIN = 1704067200; // 2024-01-01;早于此=未同步脏时间(≈1970),不盖 wall
+bool     ntpTrying   = false;              // NTP 非阻塞状态机
+bool     ntpConfigured = false;
+uint32_t ntpStartMs  = 0;
+static const int WIFI_MAX = 6;             // /wifi.txt 最多几个网络(SSID/密码交替成对)
+String   apSsid[WIFI_MAX], apPass[WIFI_MAX];
+int      apN = 0, apIdx = -1;              // 读到的网络数 / 当前正试第几个
+uint32_t apTryMs = 0;                      // 当前网络起试时刻(逐个 8s 轮换)
+String   tiBuf, tiSsidTmp;                 // 屏上文本输入缓冲 / 暂存 SSID
+int      tiStage = 0;                      // 文本输入:0=输 SSID 1=输密码
 uint8_t  vizMode     = 1;        // 数字播放可视化(设置里改 / Fn+V 快切,存 NVS):0=大数字 1=声波条 2=圆脉冲
 bool     nightMode   = false;    // 夜间/护眼模式:屏全程黑只放音,Esc/Del 弹提示,Fn+Del 进设置改回(存 NVS)
 uint32_t hintUntil   = 0;        // 夜间模式提示显示截止时刻(到点自动熄屏)
+// 电池:ADV 是电压分压 ADC(非 fuel gauge),读数会随扬声器负载抖动 → 每 10s 采样 + EMA 平滑;
+// 播放中不采样(负载偏低骗人)。UI 规则:充电 → 一直显示带百分比;拔电 <30% 才显(黄),<10% 红闪。
+int      battPct       = -1;     // -1 = 尚未采样;之后 0..100
+bool     battCharging  = false;
+uint32_t battReadMs    = 0;
+bool     lowBattWarned = false;  // 已提示过"电量低"?(回充上去再重置)
+uint32_t lowWarnUntil  = 0;      // 屏中央提示截止时刻
+int      mvSmooth      = -1;     // 平滑电池电压 mV(EMA,低电保护判断用,抗负载瞬跌)
+uint32_t lowBattAt     = 0;      // 首次进入低电(非充电)时刻,0=未进入;缓冲计时基准
 uint8_t  uiLang      = 0;        // 界面语言:0=English 1=中文(存 NVS "lang")
 int      settingsTop = 0;        // 设置菜单滚动:首个可见行索引
 uint8_t  pickKind    = 0;        // 弹窗:0=无 1=内容包 2=语言 3=SD卡信息 4=开关说明弹窗
@@ -122,7 +167,7 @@ uint8_t  dlgKind     = 0;        // 开关弹窗:0=夜间 1=动效
 bool     dlgVal      = false;    // 开关弹窗的待定值
 int      pickSel     = 0, pickTop = 0;
 std::vector<String> pickOpts;    // 当前弹窗选项
-static const int SET_ROWS = 10;  // 设置项总数
+static const int SET_ROWS = 14;  // 设置项总数(末行=电量,只读)
 static const int SET_VIS  = 6;   // 同屏显示行数(其余滚动)
 // T()/setMenuFont() 的定义在 setBright() 之后(FaceExpr 枚举之后),避免 Arduino 自动原型插到类型定义之前
 int      selRow      = 0;        // 设置菜单光标行(◀▶ 移动,Enter 改)
@@ -189,6 +234,91 @@ String styleDir() { return letterDir() + "/" + imgStyle; }
 String baseName(const String& n) { int s = n.lastIndexOf('/'); return s >= 0 ? n.substring(s + 1) : n; }
 
 void setBright(uint8_t b) { if (b != curBright) { curBright = b; M5Cardputer.Display.setBrightness(b); } }
+
+// 电池:ADV 走 pmic_adc,isCharging() 在 M5Unified 里未实现(default 分支无 ADV 处理→返 unknown),
+// 只能用电压启发式判断插电。三条组合:① 电压 >4050mV = 大概率插电 ② 相邻采样电压上升 >20mV = 充电中
+// ③ 上升过一次后粘着 60s 免电压瞬跌误判为拔电。启动头 60s 提高采样频率到 3s,便于快速捕捉插电瞬间。
+static int lastMv = -1;
+static uint32_t chargeStickyUntil = 0;
+static uint32_t bootMs = 0;
+void pollBattery(uint32_t now) {
+  if (bootMs == 0) bootMs = now;
+  uint32_t interval = (now - bootMs < 60000) ? 3000 : 10000;    // 头 60s 每 3s 采一次,便于快速捕捉插电
+  if (battPct >= 0 && now - battReadMs < interval) return;
+  battReadMs = now;
+  int raw = M5.Power.getBatteryLevel();
+  int mv  = M5.Power.getBatteryVoltage();
+  bool isC = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+  if (!isC && mv > 4050) isC = true;                            // ①高压
+  // ②上升(放宽阈值到 10mV;避开 ST_PLAYING → GAP 转换时的负载释放跃升假阳性)
+  if (!isC && lastMv > 0 && mv - lastMv > 10 && state != ST_PLAYING && state != ST_GAP) {
+    isC = true; chargeStickyUntil = now + 90000;                // 拉长粘着到 90s
+  }
+  if (!isC && now < chargeStickyUntil) isC = true;              // ③粘着
+  lastMv = mv;
+  mvSmooth = (mvSmooth < 0) ? mv : (int)(mvSmooth * 0.8f + mv * 0.2f);   // 平滑,低电判断用
+  battCharging = isC;
+  if (raw >= 0 && raw <= 100) {
+    battPct = (battPct < 0) ? raw : (int)(battPct * 0.7f + raw * 0.3f);
+  } else if (battPct < 0 && mv > 3000 && mv < 4300) {
+    battPct = (mv - 3300) * 100 / 900;                          // 兜底:线性 3.3V=0% / 4.2V=100%
+    if (battPct < 0) battPct = 0; if (battPct > 100) battPct = 100;
+  }
+  if (!battCharging && battPct >= 0 && battPct < 10 && !lowBattWarned) {
+    lowBattWarned = true; lowWarnUntil = now + 5000;
+    logWrite("\"ev\":\"lowbatt\",\"pct\":" + String(battPct));
+  } else if (battPct >= 20) {
+    lowBattWarned = false;
+  }
+  // 诊断:每次采样都落一行日志(便于事后回看真实读数)。字段:mv/raw/pct/chg/st(状态)
+  logWrite("\"ev\":\"batt\",\"chg\":" + String(battCharging ? 1 : 0) +
+           ",\"mv\":" + String(mv) + ",\"raw\":" + String(raw) +
+           ",\"pct\":" + String(battPct) + ",\"st\":" + String((int)state));
+}
+
+// 是否该显示电量:字母教学/合影 期间藏起来避免抢戏;设置、弹窗、熄屏也不显;其余(待机脸/音乐播放器/歌曲空档)显。
+bool shouldShowBattery() {
+  if (curBright == 0 || state == ST_SETTINGS || pickKind != 0 || finaleMode) return false;
+  bool letterPlaying = (state == ST_PLAYING || state == ST_GAP) &&
+                       curLetter >= 'A' && curLetter <= 'Z';
+  return !letterPlaying;
+}
+
+// 画进传入的 canvas(与主帧一起 pushSprite → 一次成帧,无闪烁)。
+// UI 简洁化(2026-06-26):平时只画电池图标 + 填充比例,不显数字;精确 % 进设置菜单末行「电量」看。
+// 颜色本身表达充电/低电状态:青=充电、白=正常、黄<30%、红闪<10%。
+void drawBatteryInto(lgfx::LovyanGFX* g) {
+  // 低电紧急横幅:无视 shouldShowBattery(玩字母时也要提示),盖在屏底(不遮中间大字母);菜单/熄屏不叠。
+  if (lowBattAt && curBright != 0 && state != ST_SETTINGS && pickKind == 0) {
+    int W = g->width(), H = g->height(), bh = 22, by = H - bh;
+    g->fillRect(0, by, W, bh, ((millis() / 600) & 1) ? TFT_RED : (uint16_t)0x6000);   // 慢闪红
+    if (uiLang) g->setFont(&fonts::efontCN_16); else g->setFont(&fonts::Font2);
+    g->setTextColor(TFT_WHITE); g->setTextDatum(middle_center);
+    g->drawString(T("Low battery - charge!", "电量低,请充电"), W / 2, by + bh / 2 - 1);
+    g->setTextDatum(top_left);
+  }
+  if (!shouldShowBattery() || battPct < 0) return;
+  bool showLow = !battCharging && battPct < 30;
+  if (!battCharging && !showLow) return;
+  uint32_t now = millis();
+  if (!battCharging && battPct < 10 && ((now / 500) & 1)) return;   // <10% 2Hz 红闪
+
+  int w = g->width();
+  int bw = 22, bh = 10, y = 2;
+  int bx = w - 6 - bw;                                              // 右缘留 4px + 电池头 2px
+  uint16_t color = battCharging ? TFT_CYAN : (battPct < 10 ? TFT_RED : (battPct < 30 ? TFT_YELLOW : TFT_WHITE));
+
+  g->drawRect(bx, y, bw, bh, color);
+  g->fillRect(bx + bw, y + 3, 2, bh - 6, color);                    // 电池头
+  int fillW = (bw - 2) * battPct / 100;
+  if (fillW > 0) g->fillRect(bx + 1, y + 1, fillW, bh - 2, color);
+
+  if (battCharging) {                                               // ⚡ 手绘小闪电覆在电池体内(白色对青有对比)
+    int lx = bx + bw / 2, ly = y + 1;                               // 顶点靠中偏上
+    g->fillTriangle(lx + 2, ly,        lx - 3, ly + 5,  lx + 0, ly + 5,  TFT_WHITE);
+    g->fillTriangle(lx + 0, ly + 4,    lx + 3, ly + 4,  lx - 2, ly + bh - 2, TFT_WHITE);
+  }
+}
 
 // 界面语言帮助(放在 FaceExpr 等类型定义之后)
 static inline const char* T(const char* en, const char* zh) { return uiLang ? zh : en; }
@@ -263,17 +393,17 @@ bool openMp3Stream(const String& path) {
 }
 
 void resolvePack() {
-  if (SD.exists("/packs/active.txt")) {
-    File f = SD.open("/packs/active.txt"); String name = f.readString(); f.close(); name.trim();
-    if (name.length() && SD.exists("/packs/" + name)) { packRoot = "/packs/" + name; return; }
+  if (SD.exists(packsBase + "/active.txt")) {
+    File f = SD.open(packsBase + "/active.txt"); String name = f.readString(); f.close(); name.trim();
+    if (name.length() && SD.exists(packsBase + "/" + name)) { packRoot = packsBase + "/" + name; return; }
   }
-  File d = SD.open("/packs");
+  File d = SD.open(packsBase);
   if (d && d.isDirectory()) {
     for (File e = d.openNextFile(); e; e = d.openNextFile())
-      if (e.isDirectory()) { packRoot = "/packs/" + baseName(e.name()); d.close(); return; }
+      if (e.isDirectory()) { packRoot = packsBase + "/" + baseName(e.name()); d.close(); return; }
     d.close();
   }
-  fatal("no pack in /packs/");
+  fatal(("no pack in " + packsBase).c_str());
 }
 
 // 读当前包 pack.txt 第2行可选 "fps=N"(或纯数字)→ 设翻页速度;无则用默认。包自定义,固件不写死
@@ -345,6 +475,7 @@ void drawLettersFrame(float pu, float pl, float scaleMul, int bounce, uint16_t c
     char b[2] = {curLetter, 0};
     g->drawString(b, W / 2, H / 2 + bounce + H / 16);
   }
+  drawBatteryInto(g);
   if (haveCanvas) canvas.pushSprite(0, 0);
 }
 
@@ -471,6 +602,7 @@ void drawPlayer(uint32_t now) {
   else if (vizMode == 2) vizRadial(g, now, rx, ry, rw, rh);
   else if (vizMode == 3) vizOrb(g, now, rx, ry, rw, rh);
   // vizMode == 0 = 无:不画(只剩封面 + 标题)
+  drawBatteryInto(g);
   if (haveCanvas) canvas.pushSprite(0, 0);
 }
 
@@ -481,6 +613,7 @@ void drawPlayerPaused() {
   drawPlayerTitle(g);
   g->fillRect(104, 56, 13, 44, TFT_WHITE);            // ❚❚ 暂停符
   g->fillRect(123, 56, 13, 44, TFT_WHITE);
+  drawBatteryInto(g);
   if (haveCanvas) canvas.pushSprite(0, 0);
 }
 
@@ -621,6 +754,7 @@ void drawFace(uint32_t now) {
     g->fillRoundRect(mx - (int)(W * 0.04f), my, (int)(W * 0.08f), 4, 2, FACE_FG);  // 中性小嘴
   }
 
+  drawBatteryInto(g);
   if (haveCanvas) canvas.pushSprite(0, 0);
 }
 
@@ -695,6 +829,7 @@ void updateDisplay() {
   }
 
   if (state == ST_PLAYING || state == ST_GAP) {
+    if (now - lastInteract > SCROFF_PLAY_MS) { setBright(0); return; }   // 播放中久无按键 → 熄背光(音继续放,护眼)
     if (finaleMode) { drawFinaleProgress(now); return; }   // 已进合影,锁定到结束
     uint32_t playMs = now - letterStart;
     if (curLetter >= '0' && curLetter <= '9') {      // 数字=放音频:播放器界面(标题+viz,canvas 双缓冲无闪)
@@ -749,6 +884,11 @@ void updateDisplay() {
   if (curLetter >= '0' && curLetter <= '9') {     // 数字播完:不进合影,回纯待机
     curLetter = 0; finaleMode = false; finaleStep = 0; frameNo = 0; lastFrame = 0;
     setBright(BRIGHT_DIM); return;
+  }
+  if (cycleHold) {                                  // 单步模式:某段播完候命,保留大字母闪动等同键续播,不进歌曲合影
+    if (screenOffMs > 0 && now - lastInteract > screenOffMs) { setBright(0); cycleHold = false; return; }  // 久无操作熄背光
+    if (now - lastFrame >= ANIM_MS) { lastFrame = now; drawLetterAnim(); }
+    return;
   }
   if (curLetter) {
     if (!finaleMode) { finaleMode = true; finaleAnchor = now; finaleStep = 0; }  // 没 cue 触发就在结束时起合影
@@ -871,7 +1011,7 @@ void startLetter(char c) {
   M5Cardputer.Speaker.stop(0);
   if (audioFile) audioFile.close();
   curLetter = c; segIdx = 0; frameNo = 0; lastFrame = 0; dataRemaining = 0;
-  finaleStep = 0; finaleMode = false; letterStart = millis(); rotIdx = 0; lastSwitch = 0;
+  finaleStep = 0; finaleMode = false; cycleHold = false; letterStart = millis(); rotIdx = 0; lastSwitch = 0;
   levelSmooth = 0; beatAvg = 0; beatHit = false;
   segs.clear();
   File d = SD.open(letterDir());
@@ -1068,14 +1208,14 @@ void navSeg(int dir) {
   M5Cardputer.Speaker.stop(0);
   if (audioFile) audioFile.close();
   segIdx = ((int)segIdx + dir + n) % n;
-  frameNo = 0; lastFrame = 0; dataRemaining = 0; letterStart = millis(); rotIdx = 0; lastSwitch = 0;
+  frameNo = 0; lastFrame = 0; dataRemaining = 0; cycleHold = false; letterStart = millis(); rotIdx = 0; lastSwitch = 0;
   beginSegment();
 }
 
 // ---------- 设置菜单(家长用) ----------
 // 包的显示名:读 /packs/<dir>/pack.txt 第一行;没有就用目录名
 String packDisplayName(const String& dir) {
-  File f = SD.open("/packs/" + dir + "/pack.txt");
+  File f = SD.open(packsBase + "/" + dir + "/pack.txt");
   if (f && !f.isDirectory()) {
     String s = f.readStringUntil('\n'); f.close(); s.trim();
     if (s.length()) return s;
@@ -1087,7 +1227,7 @@ String packDisplayName(const String& dir) {
 // 扫描 /packs/ 下所有内容包目录(跳过 _/. 开头,如 _fx 之类)
 void scanPacks() {
   packDirs.clear(); packLabels.clear();
-  File d = SD.open("/packs");
+  File d = SD.open(packsBase);
   if (d && d.isDirectory()) {
     for (File e = d.openNextFile(); e; e = d.openNextFile()) {
       if (!e.isDirectory()) continue;
@@ -1101,7 +1241,7 @@ void scanPacks() {
   for (auto& n : packDirs) packLabels.push_back(packDisplayName(n));
 }
 
-String curPackDir() { return packRoot.substring(String("/packs/").length()); }
+String curPackDir() { return packRoot.substring(packsBase.length() + 1); }   // 去掉 "<packsBase>/" 前缀
 
 // 熄屏档位显示名(30s / 1min / never)
 String screenOffLabel(uint32_t ms) {
@@ -1154,14 +1294,38 @@ void openToggleDialog(uint8_t kind) {
   drawToggleDialog();
 }
 
-// ——— 弹窗 picker(选内容包 / 选语言 / SD 卡信息):全屏列表,上下选 + Enter 确定 ———
+// 屏上文本输入(WiFi 名/密码):打字进缓冲,Enter 确定,Del 删字/退
+void drawTextInput() {
+  auto& d = M5Cardputer.Display;
+  d.fillScreen(TFT_BLACK); d.setTextDatum(top_left);
+  d.setTextColor(TFT_CYAN, TFT_BLACK);
+  if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);
+  d.drawString(tiStage == 0 ? T("WiFi name", "WiFi 名称") : T("WiFi password", "WiFi 密码"), 6, 4);
+  d.setFont(&fonts::FreeSansBold12pt7b);
+  d.setTextColor(TFT_GREEN, TFT_BLACK);
+  d.drawString(tiBuf + "_", 8, 44);                     // 明文显示(家用,方便核对)
+  d.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString("打字  Enter确定  Del删字/退", 6, 116); }
+  else { d.setFont(&fonts::Font0); d.drawString("type  Enter:ok  Del:bksp/back", 6, 116); }
+}
+
+// WiFi 列表子屏:[+添加] + 已存网络(选中按 Enter 删除)
+void openWifiList() {
+  pickKind = 6; pickTop = 0; pickSel = 0; pickOpts.clear();
+  pickOpts.push_back(T("[+ add WiFi]", "[+ 添加 WiFi]"));
+  for (int i = 0; i < apN; i++) pickOpts.push_back(apSsid[i]);
+  drawPicker();
+}
+
+// ——— 弹窗 picker(选内容包 / 选语言 / SD 卡信息 / WiFi):全屏列表,上下选 + Enter 确定 ———
 void drawPicker() {
   if (pickKind == 4) { drawToggleDialog(); return; }
+  if (pickKind == 5) { drawTextInput(); return; }
   auto& d = M5Cardputer.Display;
   d.fillScreen(TFT_BLACK); d.setTextDatum(top_left);
   d.setTextColor(TFT_CYAN, TFT_BLACK);
   if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);   // 弹窗标题中文也要 CJK 字体
-  d.drawString(pickKind == 1 ? T("Pick pack", "选内容包") : pickKind == 2 ? T("Language", "选语言") : T("Digit-key audio", "数字键音频"), 6, 3);
+  d.drawString(pickKind == 1 ? T("Pick pack", "选内容包") : pickKind == 2 ? T("Language", "选语言") : pickKind == 6 ? "WiFi" : T("Digit-key audio", "数字键音频"), 6, 3);
   d.setFont(&fonts::efontCN_16);                               // 弹窗恒用 CJK 字体(选项可能含中文/中文项)
   int N = pickOpts.size();
   if (pickSel < pickTop) pickTop = pickSel;
@@ -1230,6 +1394,34 @@ void handlePickerKeys(Keyboard_Class::KeysState& st) {
     for (auto c : st.word) if (c == ',' || c == '/' || c == ';' || c == '.') { dlgVal = !dlgVal; drawToggleDialog(); return; }
     return;
   }
+  if (pickKind == 5) {                                             // 屏上文本输入(WiFi 名/密码)
+    if (st.enter) {
+      if (tiStage == 0) { tiSsidTmp = tiBuf; tiStage = 1; tiBuf = ""; drawTextInput(); }
+      else {
+        if (tiSsidTmp.length() && apN < WIFI_MAX) { apSsid[apN] = tiSsidTmp; apPass[apN] = tiBuf; apN++; saveWifiCreds(); startNtp(); }
+        openWifiList();
+      }
+      return;
+    }
+    if (st.del) { if (tiBuf.length()) { tiBuf.remove(tiBuf.length() - 1); drawTextInput(); } else openWifiList(); return; }
+    for (auto c : st.word) if (c >= 32 && c <= 126) tiBuf += c;     // 可见字符进缓冲
+    drawTextInput();
+    return;
+  }
+  if (pickKind == 6) {                                             // WiFi 列表:[+添加] / 选网络删除
+    if (st.del) { pickKind = 0; drawSettings(); return; }
+    int N = pickOpts.size();
+    if (st.enter) {
+      if (pickSel == 0) { tiStage = 0; tiBuf = ""; tiSsidTmp = ""; pickKind = 5; drawTextInput(); }          // 添加
+      else { int i = pickSel - 1; for (int j = i; j < apN - 1; j++) { apSsid[j] = apSsid[j + 1]; apPass[j] = apPass[j + 1]; } if (apN) apN--; saveWifiCreds(); openWifiList(); }   // 删该项
+      return;
+    }
+    for (auto c : st.word) {
+      if (c == ';' || c == ',') { pickSel = (pickSel + N - 1) % N; drawPicker(); return; }
+      if (c == '.' || c == '/') { pickSel = (pickSel + 1) % N; drawPicker(); return; }
+    }
+    return;
+  }
   if (st.del) { pickKind = 0; drawSettings(); return; }            // 退格 = 取消
   if (st.enter) { applyPick(); drawSettings(); return; }            // Enter = 确定
   int N = pickOpts.size(); if (N == 0) { pickKind = 0; return; }
@@ -1248,22 +1440,29 @@ void drawSettings() {       // 交互菜单:↑↓ 移动,◀/▶ 改值/打开,
   d.drawString(T("SETTINGS", "设置"), 6, 3);
   setMenuFont(&d);
   String packName = packDirs.empty() ? T("(none)", "(无)") : packDisplayName(curPackDir());
-  String labels[SET_ROWS] = {            // 语言 → 内容包 → 画风 → 动效 → 夜间 → 可视化/熄屏 → U盘/卡信息/重置
+  String labels[SET_ROWS] = {            // 语言→内容包→画风→动效→模式→夜间→可视化→熄屏→WiFi→时间同步→U盘→卡信息→重置
     T("language", "语言"), T("pick pack", "内容包"), T("style", "画风"), T("motion fx", "动效"),
-    T("night mode", "夜间模式"), T("digit viz", "可视化"), T("screen off", "熄屏"), T("USB drive", "U盘模式"),
-    T("SD info", "SD 卡信息"), T("reset", "恢复默认"),
+    T("mode", "模式"),
+    T("night mode", "夜间模式"), T("digit viz", "可视化"), T("screen off", "熄屏"),
+    T("WiFi", "WiFi"), T("time sync", "时间同步"),
+    T("USB drive", "U盘模式"), T("SD info", "SD 卡信息"), T("reset", "恢复默认"),
+    T("battery", "电量"),
   };
   String values[SET_ROWS] = {
     uiLang ? "中文" : "English",
     packName,
     imgStyle == 'A' ? T("pixel", "像素") : T("flat", "扁平"),
     animFx ? T("on", "开") : T("off", "关"),
+    playMode == PM_STEP ? T("Step", "逐个") : T("Full", "完整"),  // 逐个=简单信息版(同键名→音→词环绕);完整=一次播完
     nightMode ? T("on", "开") : T("off", "关"),
     vizName(),
     screenOffLabel(screenOffMs),
+    "(" + String(apN) + ")",             // WiFi:已存几个网络;Enter 进列表 加/删
+    timeStatus(),                        // 时间同步:已同步时间 / 未同步 / 同步中;Enter 手动同步
     T("off", "关"),                      // U盘:当前不在该模式;Enter 重启进入
     T("view", "查看"),                   // SD 卡信息:Enter 看数字键音频绑定
     T("go", "执行"),                     // 恢复默认:Enter 执行
+    (battPct < 0 ? String("--") : (battCharging ? String("+") + battPct + "%" : String(battPct) + "%")),  // 电量:+ 前缀=充电中
   };
   if (selRow < settingsTop) settingsTop = selRow;
   if (selRow >= settingsTop + SET_VIS) settingsTop = selRow - SET_VIS + 1;
@@ -1290,17 +1489,21 @@ void changeRow(int dir) {
     case 1: openPicker(1); break;                      // 内容包 → 弹窗
     case 2: imgStyle = (imgStyle == 'A') ? 'B' : 'A'; prefs.putUChar("style", (uint8_t)imgStyle); break;  // 画风(存 NVS 覆盖包默认)
     case 3: openToggleDialog(1); break;                // 动效 → 开关说明弹窗
-    case 4: openToggleDialog(0); break;                // 夜间模式 → 开关说明弹窗
-    case 5: vizMode = (vizMode + 4 + dir) % 4; prefs.putUChar("viz", vizMode); break;  // 可视化
-    case 6: cycleScreenOff(); break;                   // 熄屏时长
-    case 7: prefs.putBool("usbmsc", true); delay(120); ESP.restart(); break;   // U 盘模式
-    case 8: openPicker(3); break;                      // SD 卡信息(只读)→ 弹窗
-    case 9:                                            // 恢复默认(不动内容包;画风回包默认)
+    case 4: playMode = (playMode == PM_STEP) ? PM_FULL : PM_STEP; prefs.putUChar("playmode", playMode); break;  // 模式:完整↔逐个(游戏待开发暂不进切换)
+    case 5: openToggleDialog(0); break;                // 夜间模式 → 开关说明弹窗
+    case 6: vizMode = (vizMode + 4 + dir) % 4; prefs.putUChar("viz", vizMode); break;  // 可视化
+    case 7: cycleScreenOff(); break;                   // 熄屏时长
+    case 8: openWifiList(); break;                     // WiFi → 列表子屏(屏上加/删,存 NVS)
+    case 9: startNtp(); drawSettings(); break;         // 时间同步 → 手动发起 NTP(状态见值列)
+    case 10: prefs.putBool("usbmsc", true); delay(120); ESP.restart(); break;   // U 盘模式
+    case 11: openPicker(3); break;                     // SD 卡信息(只读)→ 弹窗
+    case 12:                                           // 恢复默认(不动内容包;画风回包默认)
       animFx = true;     prefs.putBool("animfx", true);
       vizMode = 1;       prefs.putUChar("viz", 1);
-      screenOffMs = 60000; prefs.putUInt("scroff", 60000);
+      screenOffMs = 30000; prefs.putUInt("scroff", 30000);
       nightMode = false; prefs.putBool("night", false);
       uiLang = 0;        prefs.putUChar("lang", 0);
+      playMode = PM_FULL; prefs.putUChar("playmode", PM_FULL);
       prefs.remove("style"); loadPackFps();            // 画风清覆盖 → 回内容包默认
       selRow = 0; settingsTop = 0;
       break;
@@ -1339,10 +1542,10 @@ void exitSettings() {
 
 // 切包:写 active.txt(先删再写)+ 重载包级资源。不显 OK/不退出(菜单里原地切)
 void applyPack(const String& dir) {
-  if (SD.exists("/packs/active.txt")) SD.remove("/packs/active.txt");
-  File f = SD.open("/packs/active.txt", FILE_WRITE);
+  if (SD.exists(packsBase + "/active.txt")) SD.remove(packsBase + "/active.txt");
+  File f = SD.open(packsBase + "/active.txt", FILE_WRITE);
   if (f) { f.print(dir); f.close(); }
-  packRoot = "/packs/" + dir;
+  packRoot = packsBase + "/" + dir;
   loadPackFps();
   if (dingBuf) { free(dingBuf); dingBuf = nullptr; }
   dingBuf = loadWholeFile(packRoot + "/ding.wav", &dingSize);
@@ -1384,6 +1587,12 @@ void handleKeys() {
   if (!nightMode) setBright(BRIGHT_ON);               // 夜间模式不点亮(按键只放音)
   lastInteract = millis();                            // 任意键唤醒并重置熄屏倒计时
   auto st = M5Cardputer.Keyboard.keysState();
+  if (!(state == ST_SETTINGS && pickKind == 5)) {     // 输 WiFi 名/密码时不记键(防密码明文进日志)
+    for (auto c : st.word) logKey(c);                 // 数据记录:所有按键(数据全,统计时再过滤)
+    if (st.enter) logKeyName("enter");
+    if (st.del)   logKeyName("del");
+    if (st.fn)    logKeyName("fn");
+  }
 
   // Fn 组合:进设置菜单(全部设置在里面改);Fn+V 唯一快捷=数字播放时快切 viz(与菜单联动同一值)
   if (st.fn) {
@@ -1407,7 +1616,13 @@ void handleKeys() {
     if (c == ' ') { togglePause(); playFx(state == ST_PAUSED ? "pause" : "play"); return; }
     if (c == ',') { if (curLetter >= '0' && curLetter <= '9') navSeg(-1); else navLetter(-1); return; }  // ◀ 数字时=上一个音频,否则上一个字母
     if (c == '/') { if (curLetter >= '0' && curLetter <= '9') navSeg(+1); else navLetter(+1); return; }  // ▶ 数字时=下一个音频,否则下一个字母
-    if (isalpha((unsigned char)c)) { startLetter(toupper(c)); return; }
+    if (isalpha((unsigned char)c)) {
+      char up = toupper(c);
+      // 单步循环(简单信息版):同一字母再按 = 下一原子(名→音→词…环绕);换字母或单段包 → 从头
+      if (playMode == PM_STEP && up == curLetter && segs.size() > 1) navSeg(+1);
+      else startLetter(up);
+      return;
+    }
     if (isdigit((unsigned char)c)) { startLetter(c); return; }     // 数字键 = 第 c 项歌/音频(/packs/<包>/<数字>/)
     if (c == '=' || c == ']') { setVol(volume + 25); playFx("louder"); return; }   // = 或 ] 放大
     if (c == '-' || c == '[') { setVol(volume - 25); playFx("quieter"); return; }   // - 或 [ 减小
@@ -1507,12 +1722,91 @@ void enterUsbMsc() {
   USB.begin();
 }
 
+// ---------- 使用数据记录(P0:先只相对时间;NTP 墙钟为可选层)----------
+static String jkey(char c) {                          // 把一个键安全嵌进 JSON 字符串
+  if (c == '"') return "\\\"";
+  if (c == '\\') return "\\\\";
+  if (c >= 32 && c <= 126) return String(c);
+  char b[8]; snprintf(b, sizeof b, "\\u%04x", (unsigned char)c); return String(b);
+}
+static const char* logCtx() {                         // 当前上下文(模式),进日志的 mode 字段
+  if (state == ST_SETTINGS) return "menu";
+  if (curLetter >= '0' && curLetter <= '9') return "digit";
+  return playMode == PM_STEP ? "step" : (playMode == PM_GAME ? "game" : "full");
+}
+void logWrite(const String& fields) {                 // 外层自动带 boot/ms/(wall);fields=中段
+  if (!logFile) return;
+  String line = "{\"boot\":" + String(bootCount) + ",\"ms\":" + String(millis());
+  if (haveWall) { time_t w = time(nullptr); if (w >= WALL_MIN) line += ",\"wall\":" + String((uint32_t)w); }
+  line += "," + fields + "}\n";
+  logFile.print(line);
+  logFile.flush();                                    // 每条落盘:娃随时断电最多丢一条
+}
+void logKey(char c)            { logWrite("\"ev\":\"press\",\"mode\":\"" + String(logCtx()) + "\",\"key\":\"" + jkey(c) + "\""); }
+void logKeyName(const char* n) { logWrite("\"ev\":\"press\",\"mode\":\"" + String(logCtx()) + "\",\"key\":\"" + String(n) + "\""); }
+// ---- WiFi 屏上配置(存 NVS,掉电不丢;成品家长在设备上配,不用碰文件)----
+void loadWifiCreds() {                                // 开机从 NVS 载入已存网络 → apSsid/apPass/apN
+  apN = 0;
+  int n = prefs.getUChar("wifin", 0);
+  for (int i = 0; i < n && apN < WIFI_MAX; i++) {
+    String s = prefs.getString(("wssid" + String(i)).c_str(), "");
+    if (!s.length()) continue;
+    apSsid[apN] = s; apPass[apN] = prefs.getString(("wpass" + String(i)).c_str(), ""); apN++;
+  }
+}
+void saveWifiCreds() {
+  prefs.putUChar("wifin", apN);
+  for (int i = 0; i < apN; i++) {
+    prefs.putString(("wssid" + String(i)).c_str(), apSsid[i]);
+    prefs.putString(("wpass" + String(i)).c_str(), apPass[i]);
+  }
+}
+void startNtp() {                                     // (重新)发起连网同步;已同步则保留旧时间只刷新
+  if (!apN || ntpTrying) return;
+  ntpTrying = true; ntpConfigured = false; apIdx = -1; ntpStartMs = millis();
+}
+String timeStatus() {                                 // 「时间同步」值列状态串
+  if (haveWall) {
+    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+    char b[16]; snprintf(b, sizeof b, "%02d-%02d %02d:%02d", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+    return String(b);
+  }
+  if (!apN) return T("no wifi", "未配");
+  if (ntpTrying) return T("syncing", "同步中");
+  return T("not synced", "未同步");
+}
+
+void pollNtp() {                                      // 非阻塞:连上→configTime→时间有效就写 anchor + 断网省电
+  if (!ntpTrying) return;
+  if (!ntpConfigured) {
+    if (WiFi.status() == WL_CONNECTED) { configTime(8 * 3600, 0, "pool.ntp.org", "time.apple.com"); ntpConfigured = true; ntpStartMs = millis(); return; }   // 东八区,localtime 显本地;time()仍存UTC epoch
+    if (apIdx < 0 || millis() - apTryMs > 8000) {      // 首次或当前网络 8s 没连上 → 试下一个
+      apIdx++;
+      if (apIdx >= apN) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); ntpTrying = false; return; }   // 都试过,放弃(只相对时间)
+      WiFi.disconnect(true); WiFi.mode(WIFI_STA);
+      WiFi.begin(apSsid[apIdx].c_str(), apPass[apIdx].c_str());
+      apTryMs = millis();
+    }
+    return;
+  }
+  time_t now = time(nullptr);
+  if (now >= WALL_MIN) {                              // 时间真同步上了
+    haveWall = true;
+    logWrite("\"ev\":\"clock\",\"src\":\"ntp\"");     // boot+ms+wall 自带 = anchor,回填同步前的数据
+    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);       // 同步完断网省电
+    ntpTrying = false;
+  } else if (millis() - ntpStartMs > 20000) {
+    WiFi.disconnect(true); WiFi.mode(WIFI_OFF); ntpTrying = false;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
   M5Cardputer.Display.setRotation(1);
   prefs.begin("abc", false);                          // NVS 提前:开机即判夜间模式 / U 盘模式
+  bootCount = prefs.getUInt("bootn", 0) + 1; prefs.putUInt("bootn", bootCount);   // 开机计数,日志按 boot 分组
   nightMode = prefs.getBool("night", false);
   uiLang = prefs.getUChar("lang", 0); if (uiLang > 1) uiLang = 0;
   if (nightMode) {
@@ -1559,13 +1853,34 @@ void setup() {
   }
 
   mp3dec = MP3InitDecoder();                           // 数字音频 mp3 解码器(失败则数字目录只能放 wav)
+  // 使用数据记录:日志收进 APP_DIR(不污染卡根);可选 NTP(有 wifi.txt 才连网,非阻塞)
+  if (!SD.exists(APP_DIR)) SD.mkdir(APP_DIR);
+  logFile = SD.open(String(APP_DIR) + "/log.jsonl", FILE_APPEND);
+  logWrite("\"ev\":\"session\",\"mode\":\"boot\"");
+  loadWifiCreds();                                      // 已存的 WiFi(NVS,设备上配的)
+  String wifiPath = SD.exists(String(APP_DIR) + "/wifi.txt") ? String(APP_DIR) + "/wifi.txt" : "/wifi.txt";  // 优先应用目录,兼容根目录
+  if (SD.exists(wifiPath)) {                            // 可选:wifi.txt(SSID/密码交替成对)批量预置/导入
+    File wf = SD.open(wifiPath);
+    if (wf) {
+      while (apN < WIFI_MAX) {
+        String s = wf.readStringUntil('\n'); s.trim();
+        String p = wf.readStringUntil('\n'); p.trim();
+        if (!s.length()) break;
+        apSsid[apN] = s; apPass[apN] = p; apN++;
+      }
+      wf.close();
+    }
+  }
+  if (apN) { ntpTrying = true; ntpStartMs = millis(); }  // 有网络就由 pollNtp 逐个非阻塞试连同步
+  if (SD.exists(String(APP_DIR) + "/packs")) packsBase = String(APP_DIR) + "/packs";   // 内容包:优先应用目录,没有回退 /packs(兼容老卡)
   resolvePack();
   // dumpSDTree(Serial);                              // 诊断用:遍历整卡打串口(上千帧很慢)— 正常启动不跑,需要排查时再开
   loadPackFps();
   dingBuf = loadWholeFile(packRoot + "/ding.wav", &dingSize);
   fxBuf = (uint8_t*)malloc(FXCAP);                    // 功能提示音复用缓冲
-  screenOffMs = prefs.getUInt("scroff", 60000);
+  screenOffMs = prefs.getUInt("scroff", 30000);
   animFx = prefs.getBool("animfx", true);
+  playMode = prefs.getUChar("playmode", PM_FULL); if (playMode > PM_STEP) playMode = PM_FULL;
   // 画风(imgStyle)不再从 NVS 读:由 loadPackFps() 按内容包 pack.txt 的 style= 决定(默认扁平)
   vizMode = prefs.getUChar("viz", 1); if (vizMode > 3) vizMode = 1;   // 数字可视化:默认声波条(不与标题/数字键重影)
   if (!nightMode) drawIdle();                          // 夜间模式开机保持黑屏
@@ -1579,6 +1894,7 @@ void loop() {
     delay(10); return;
   }
   handleKeys();
+  pollNtp();                                          // 非阻塞:有 /wifi.txt 才动,同步完即停
   switch (state) {
     case ST_PLAYING:
       pumpAudio();
@@ -1587,12 +1903,62 @@ void loop() {
       }
       break;
     case ST_GAP:
-      if (millis() - gapStart >= SEG_GAP_MS) { segIdx++; beginSegment(); }
+      if (millis() - gapStart >= SEG_GAP_MS) {
+        if (playMode == PM_STEP && curLetter >= 'A' && curLetter <= 'Z') {  // 单步仅对字母;数字音乐播放器仍顺序连播
+          state = ST_IDLE; cycleHold = true; idleSince = millis(); lastInteract = millis();
+        } else { segIdx++; beginSegment(); }           // 连播:顺序播下一段
+
+      }
       break;
     case ST_IDLE:
     case ST_PAUSED:
     case ST_SETTINGS: break;
   }
   updateDisplay();
+  // 设置菜单/暂停屏 updateDisplay 早退,熄屏也会被跳过 → 在 loop 层补一条通用熄屏检查
+  if ((state == ST_SETTINGS || state == ST_PAUSED) && screenOffMs > 0 && curBright != 0
+      && millis() - lastInteract > screenOffMs) setBright(0);
+  pollBattery(millis());
+
+  // === 低电保护(优先于 15min 空闲深睡)===
+  // 拔线 + 平滑电压低于 WARN → drawBatteryInto 持续显红横幅提示;缓冲 2min 或跌破 CRIT → 主动深睡自保。
+  // 开机 30s 内只提示不关(避开开机瞬态误判)。充电/回升即取消。
+  if (!usbMscActive && !battCharging && mvSmooth > 0 && mvSmooth < LOWBATT_WARN_MV) {
+    if (lowBattAt == 0) { lowBattAt = millis(); logWrite("\"ev\":\"lowbatt_warn\",\"mv\":" + String(mvSmooth)); }
+    bool graceOver = millis() - lowBattAt > LOWBATT_GRACE_MS;
+    if ((graceOver || mvSmooth < LOWBATT_CRIT_MV) && millis() - bootMs > 30000) {
+      M5Cardputer.Speaker.stop(0); M5Cardputer.Speaker.stop(1);
+      if (audioFile) audioFile.close();
+      logWrite("\"ev\":\"lowbatt_shutdown\",\"mv\":" + String(mvSmooth));
+      if (logFile) logFile.flush();
+      setBright(0);
+      esp_deep_sleep_start();                                   // 自保:充电后按电源键重启
+    }
+  } else {
+    lowBattAt = 0;                                              // 充电了/电压回升 → 取消提示与计时
+  }
+
+  // === 睡眠阶梯(不含 U 盘模式)===
+  uint32_t sinceKey = millis() - lastInteract;
+  bool isPlaying = (state == ST_PLAYING || state == ST_GAP) || (M5Cardputer.Speaker.isPlaying(0) > 0);
+
+  // Deep sleep:最后按键 15min → 停音(如在播)+ 落日志 + 深睡。唤醒=电源键(硬复位)。
+  if (!usbMscActive && sinceKey > DEEP_SLEEP_MS) {
+    if (isPlaying) {                                          // 「看护」:走开太久,停当前播放
+      M5Cardputer.Speaker.stop(0); M5Cardputer.Speaker.stop(1);
+      if (audioFile) audioFile.close();
+      state = ST_IDLE; curLetter = 0; segIdx = 0; finaleMode = false;
+      logWrite("\"ev\":\"care_stop\",\"reason\":\"idle15\"");
+    }
+    logWrite("\"ev\":\"deepsleep\"");
+    if (logFile) logFile.flush();
+    setBright(0);
+    esp_deep_sleep_start();                                   // never returns;唤醒=复位从零启动
+  }
+
+  // 2026-06-26 砍掉 light sleep:每 200ms 停/启 I2S 会让 ES8311+功放固定 pop(用户实测有爆破音),
+  // 且 TinyUSB CDC 每次打盹都掉 → 家长/开发者插 USB 不稳。收益(仅 30s→15min 窗口内的 CPU 空跑)
+  // 远小于代价。真正省电靠 (a) 30s 熄背光 + (b) 15min deep sleep 兜底,已足够解决"过夜掉电"痛点。
+
   delay(1);
 }
