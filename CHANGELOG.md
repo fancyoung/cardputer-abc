@@ -4,11 +4,12 @@ All notable changes to the Cardputer-ABC firmware.
 
 ## v1.2.0 — 2026-06-27
 
-Everything accumulated since v1.1.0: a second play mode, usage logging, on-device
-WiFi + NTP, an SD-layout tidy-up, and a full power-management pass.
+Everything accumulated since v1.1.0: game mode, a second play mode, usage logging,
+on-device WiFi + NTP, an SD-layout tidy-up, and a full power-management pass.
 
 ### Added
-- **Step mode** — press a letter to hear one segment at a time; pressing the same key advances (name → phonics → words → wrap). The Settings "mode" now cycles **Full → Step**.
+- **Game mode (L1)** — the device asks for a letter (big glyph + spoken name), the child finds the key. Correct → congrats sound + streak; wrong → the pressed key's name is spoken and a left/right hint appears (zero-penalty — a miss becomes a mini-lesson). Three visual skins (mole / shoot / drive), switch live with `◀ ▶`. Re-prompts after 5 s of silence. All attempts are logged. Optional sound pool: put `congrats-1..3.wav` / `wrong-1..2.wav` under `packs/_game/` (falls back to built-in tones). Works best with an atom pack (e.g. `us-teach`) that has per-letter `10-name.wav`.
+- **Step mode** — press a letter to hear one segment at a time; pressing the same key advances (name → phonics → words → wrap). The Settings "mode" now cycles **Full → Step → Game**.
 - **Usage log** — every keypress + timestamp is appended as JSONL to `/cardputer-abc/log.jsonl` on the SD card. Parents can run `tools/stats.py` for per-letter counts / reaction times / trends.
 - **WiFi + NTP wall-clock** — configure WiFi on the device (on-screen keyboard, stored in NVS; multiple networks) and a "time sync" menu item. Log events get real timestamps once synced. *(Requires the `huge_app` partition to fit the WiFi stack.)*
 - **State-aware screen-off** — backlight off after **3 min while playing** (audio continues — eye-care) or **30 s idle**. Anchored to the last keypress.
@@ -24,7 +25,6 @@ WiFi + NTP, an SD-layout tidy-up, and a full power-management pass.
 ### Notes
 - **Content-pack format is unchanged** — no need to regenerate or re-download SD packs. Keep them in `/packs/` or move them under `/cardputer-abc/packs/`.
 - Charging detection is a **voltage heuristic** (Cardputer/ADV's ADC power path exposes no `isCharging()`); charging only works with the **power switch ON**, and while plugged in the ADC reads the charge rail, not the true cell voltage.
-- **Game mode is NOT in this release** — a working L1 prototype exists on a side branch but has not been merged.
 
 ## v1.1.0
 

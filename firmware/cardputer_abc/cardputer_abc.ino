@@ -72,7 +72,7 @@ static const uint16_t PALETTE[] = {TFT_RED,  TFT_ORANGE,  TFT_YELLOW, TFT_GREEN,
                                    TFT_CYAN, TFT_MAGENTA, TFT_PINK,   TFT_WHITE};
 static const int PALETTE_N = sizeof(PALETTE) / sizeof(PALETTE[0]);
 
-enum State : uint8_t { ST_IDLE, ST_PLAYING, ST_GAP, ST_PAUSED, ST_SETTINGS };
+enum State : uint8_t { ST_IDLE, ST_PLAYING, ST_GAP, ST_PAUSED, ST_SETTINGS, ST_GAME };
 
 State    state       = ST_IDLE;
 State    pausedFrom  = ST_PLAYING;
@@ -132,6 +132,22 @@ char     imgStyle    = 'A';      // 画风(设置里 S 切,存 NVS):'A'=像素 /
 enum { PM_FULL = 0, PM_STEP = 1, PM_GAME = 2 };   // 模式:完整(一次播完)/逐个(同键逐段循环)/游戏(待开发,占枚举位暂不进切换)
 uint8_t  playMode    = PM_FULL;  // 当前模式(设置里切,存 NVS "playmode"):完整=顺序播完该字母全部段;逐个=按字母只播1段、同键再按下一段环绕、换键归位(简单信息版);游戏=未实现
 bool     cycleHold   = false;    // 单步模式:某段播完后停在当前字母候命(屏幕保留大字母闪动,不进歌曲合影,不清 curLetter 以便同键续播)
+// ---- 游戏模式(P1:L1 单字母匹配;皮=打地鼠/打枪/开车,◀▶ 现场切;难度轴后续叠)----
+// 核心循环:出题(大字母+念名)→ 等按 → 对=祝贺音+庆祝;错=念错键名+左右提示(零惩罚)→ 久未按重念。全程埋点。
+enum GameSub : uint8_t { GS_WAIT, GS_REWARD };
+enum GameTheme : uint8_t { GT_MOLE, GT_GUN, GT_DRIVE, GT_COUNT };
+uint8_t  gameTheme   = GT_MOLE;  // 呈现皮(存 NVS "gtheme")
+char     gameTarget  = 0;        // 当前目标字母
+char     gameWrong   = 0;        // 最近按错的键(画方向提示用,0=无)
+char     gamePendingSay = 0;     // 待播:错误提示音放完后再念这个键名(0=无),把"错"变顺带认字
+uint8_t  gameSub     = GS_WAIT;  // 子状态:等按 / 庆祝中
+uint16_t gameStreak  = 0;        // 连对数
+uint32_t gameRepromptAt = 0;     // 下次重念目标的时刻(久未按对的脚手架)
+uint32_t gameHintUntil  = 0;     // 方向提示显示到期
+uint32_t gameTimer      = 0;     // 庆祝结束 → 下一题的时刻
+static const uint32_t GAME_REPROMPT_MS = 5000;
+// 字母在键盘上的横向列(0=最左 9=最右),给"在你左边/右边"的方向提示;QWERTY 物理布局近似
+static const uint8_t GAME_KEYCOL[26] = {0,4,2,2,2,3,4,5,7,6,7,8,6,5,8,9,0,3,1,4,6,3,1,1,5,0};
 // ---- 使用数据记录 + WiFi 预置:本应用 SD 数据统一收进 APP_DIR(不污染卡根,跟别的固件分得清)----
 // 注:/packs /audio 是已有的用户内容,暂不动(挪了破坏现有卡);只把本次新增的日志/wifi 收进来。改名只需改这一行。
 static const char* APP_DIR = "/cardputer-abc";
@@ -823,6 +839,7 @@ void updateDisplay() {
   uint32_t now = millis();
   if (now < volOverlayUntil) return;
   if (state == ST_PAUSED || state == ST_SETTINGS) return;   // 菜单是静态画面,进/选时画一次
+  if (state == ST_GAME) return;                             // 游戏画面事件驱动(gameDraw),此处不每帧重画
   if (nightMode) {                                          // 夜间模式:屏常黑只放音;Esc/Del 提示显示完自动熄
     if (hintUntil) { if (now < hintUntil) return; hintUntil = 0; }
     setBright(0); return;
@@ -1453,7 +1470,7 @@ void drawSettings() {       // 交互菜单:↑↓ 移动,◀/▶ 改值/打开,
     packName,
     imgStyle == 'A' ? T("pixel", "像素") : T("flat", "扁平"),
     animFx ? T("on", "开") : T("off", "关"),
-    playMode == PM_STEP ? T("Step", "逐个") : T("Full", "完整"),  // 逐个=简单信息版(同键名→音→词环绕);完整=一次播完
+    playMode == PM_GAME ? T("Game", "游戏") : playMode == PM_STEP ? T("Step", "逐个") : T("Full", "完整"),  // 完整/逐个/游戏
     nightMode ? T("on", "开") : T("off", "关"),
     vizName(),
     screenOffLabel(screenOffMs),
@@ -1489,7 +1506,7 @@ void changeRow(int dir) {
     case 1: openPicker(1); break;                      // 内容包 → 弹窗
     case 2: imgStyle = (imgStyle == 'A') ? 'B' : 'A'; prefs.putUChar("style", (uint8_t)imgStyle); break;  // 画风(存 NVS 覆盖包默认)
     case 3: openToggleDialog(1); break;                // 动效 → 开关说明弹窗
-    case 4: playMode = (playMode == PM_STEP) ? PM_FULL : PM_STEP; prefs.putUChar("playmode", playMode); break;  // 模式:完整↔逐个(游戏待开发暂不进切换)
+    case 4: playMode = (playMode + 1) % 3; prefs.putUChar("playmode", playMode); break;  // 模式:完整→逐个→游戏 循环(退设置时若=游戏则进游戏)
     case 5: openToggleDialog(0); break;                // 夜间模式 → 开关说明弹窗
     case 6: vizMode = (vizMode + 4 + dir) % 4; prefs.putUChar("viz", vizMode); break;  // 可视化
     case 7: cycleScreenOff(); break;                   // 熄屏时长
@@ -1536,6 +1553,7 @@ void enterSettings() {
 void exitSettings() {
   state = ST_IDLE; curLetter = 0; finaleMode = false; finaleStep = 0;
   frameNo = 0; lastFrame = 0;
+  if (playMode == PM_GAME) { gameStart(); return; }   // 选了游戏模式 → 退设置即开玩
   if (nightMode) setBright(0);                         // 夜间模式:退设置即熄屏
   else drawIdle();
 }
@@ -1582,6 +1600,140 @@ void drawNightHint() {
   hintUntil = millis() + 2500;
 }
 
+// ---------- 游戏模式 ----------
+// 念某字母的"名"原子(出题/念错键名都用);用当前包的 <字母>/10-name.wav,音频在 loop 的 ST_GAME 分支 pumpAudio 播
+void gameSay(char L) {
+  M5Cardputer.Speaker.stop(0);
+  if (audioFile) audioFile.close();
+  dataRemaining = 0; segIsMp3 = false;
+  String p = packRoot + "/" + String(L) + "/10-name.wav";
+  if (SD.exists(p) && openWavStream(p)) bufIdx = 0;
+  else playDing();                                    // 包没有该原子(如歌曲包)→ 退回叮,逻辑不挂
+}
+
+// 祝贺音:优先 SD 共享池 _game/congrats-N.wav(可换文件调音),没有就兜底上行琶音
+void gameCongrats() {
+  M5Cardputer.Speaker.stop(0);
+  if (audioFile) audioFile.close();
+  dataRemaining = 0; segIsMp3 = false;
+  String p = packsBase + "/_game/congrats-" + String(1 + random(3)) + ".wav";
+  if (SD.exists(p) && openWavStream(p)) { bufIdx = 0; return; }
+  static const int notes[4] = {523, 659, 784, 1047};  // C-E-G-高C
+  for (int i = 0; i < 4; i++) { M5Cardputer.Speaker.tone(notes[i], 110); delay(115); }
+}
+
+// 温柔错误提示音:_game/wrong-N.wav(软童声+下行铃,不惩罚);没有则兜底软下行音
+void gameWrongCue() {
+  M5Cardputer.Speaker.stop(0);
+  if (audioFile) audioFile.close();
+  dataRemaining = 0; segIsMp3 = false;
+  String p = packsBase + "/_game/wrong-" + String(1 + random(2)) + ".wav";
+  if (SD.exists(p) && openWavStream(p)) { bufIdx = 0; return; }
+  M5Cardputer.Speaker.tone(622, 130); delay(135); M5Cardputer.Speaker.tone(466, 180);  // 兜底:温柔下行两音
+}
+
+// 画一帧游戏画面(事件驱动:出题/按错/庆祝/切皮时各画一次,不每帧重画)
+void gameDraw(uint32_t now) {
+  auto& d = M5Cardputer.Display;
+  uint16_t bg, accent; const char* skin;
+  switch (gameTheme) {
+    case GT_GUN:   bg = 0x000C; accent = TFT_RED;   skin = T("Shoot", "打枪");   break;
+    case GT_DRIVE: bg = 0x2945; accent = TFT_CYAN;  skin = T("Drive", "开车");   break;
+    default:       bg = 0x0260; accent = TFT_GREEN; skin = T("Mole",  "打地鼠"); break;
+  }
+  d.fillScreen(bg);
+  if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);
+  d.setTextDatum(top_left);  d.setTextColor(0x8410, bg); d.drawString(skin, 6, 4);
+  d.setTextDatum(top_right); d.drawString(String(T("streak ", "连对 ")) + gameStreak, 234, 4);
+  bool reward = (gameSub == GS_REWARD);
+  d.setTextDatum(middle_center);
+  d.setFont(&fonts::FreeSansBold24pt7b); d.setTextSize(2);
+  d.setTextColor(reward ? TFT_YELLOW : accent, bg);
+  char t[2] = {gameTarget, 0}; d.drawString(t, 120, 64);
+  d.setTextSize(1);
+  if (reward) {
+    d.setTextColor(TFT_YELLOW, bg); d.setFont(&fonts::FreeSansBold12pt7b);
+    d.drawString("* * YAY * *", 120, 118);
+  } else if (gameWrong && now < gameHintUntil) {       // 按错:方向提示(目标在左/右)
+    int tc = GAME_KEYCOL[gameTarget - 'A'], wc = GAME_KEYCOL[gameWrong - 'A'];
+    const char* arrow = (tc < wc) ? "<<<" : (tc > wc) ? ">>>" : "^^^";
+    char hb[20]; snprintf(hb, sizeof hb, "%s  %c ?", arrow, gameTarget);
+    d.setTextColor(TFT_ORANGE, bg); d.setFont(&fonts::FreeSansBold12pt7b);
+    d.drawString(hb, 120, 118);
+  } else {
+    d.setTextColor(0x8410, bg);
+    if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString("按这个字母!", 120, 118); }
+    else { d.setFont(&fonts::FreeSansBold9pt7b); d.drawString("press this letter!", 120, 120); }
+  }
+}
+
+// 出一道题:念目标字母名 + 画屏 + 排重念计时
+void gamePrompt(uint32_t now) {
+  gameSub = GS_WAIT; gameWrong = 0; gameHintUntil = 0; gamePendingSay = 0;
+  gameRepromptAt = now + GAME_REPROMPT_MS;
+  gameSay(gameTarget);
+  gameDraw(now);
+}
+
+// 下一题:换个不同字母
+void gameNext(uint32_t now) {
+  char prev = gameTarget;
+  do { gameTarget = 'A' + random(26); } while (gameTarget == prev);
+  gamePrompt(now);
+}
+
+// 答对:连对+1、庆祝音+YAY,1.3s 后下一题
+void gameReward(uint32_t now) {
+  gameSub = GS_REWARD; gameStreak++;
+  gameTimer = now + 1600;                              // 容下 ~1.45s 祝贺音放完再出下一题
+  gameDraw(now);
+  gameCongrats();
+}
+
+// 进入游戏:随机首题
+void gameStart() {
+  state = ST_GAME; setBright(BRIGHT_ON);
+  gameStreak = 0; gameSub = GS_WAIT;
+  gameTarget = 'A' + random(26);
+  gamePrompt(millis());
+}
+
+// 游戏内按键:◀▶ 切皮;字母键判定(对=奖励,错=念错键名+左右提示,零惩罚);全埋点
+void gameKey(Keyboard_Class::KeysState& st) {
+  uint32_t now = millis();
+  for (auto c : st.word) {
+    if (c == ',') { gameTheme = (gameTheme + GT_COUNT - 1) % GT_COUNT; prefs.putUChar("gtheme", gameTheme); gameDraw(now); return; }
+    if (c == '/' || c == '.') { gameTheme = (gameTheme + 1) % GT_COUNT; prefs.putUChar("gtheme", gameTheme); gameDraw(now); return; }
+  }
+  if (gameSub == GS_REWARD) return;                   // 庆祝中忽略
+  for (auto c : st.word) {
+    if (!isalpha((unsigned char)c)) continue;
+    char up = toupper(c);
+    if (up == gameTarget) {
+      logWrite("\"ev\":\"game\",\"r\":\"ok\",\"t\":\"" + String(gameTarget) + "\",\"streak\":" + String(gameStreak));
+      gameReward(now);
+    } else {
+      gameWrong = up; gameHintUntil = now + 3000;
+      gameRepromptAt = now + 3500;                     // 错后:软提示+念错键名都放完,再重念目标
+      logWrite("\"ev\":\"game\",\"r\":\"miss\",\"t\":\"" + String(gameTarget) + "\",\"k\":\"" + String(up) + "\"");
+      gameWrongCue();                                  // 先软"哎呀"(不惩罚)
+      gamePendingSay = up;                             // 放完后再念按到的键(顺带认字)
+      gameDraw(now);
+    }
+    return;
+  }
+}
+
+// 每帧:庆祝到点进下一题;方向提示过期清掉;久未按对重念目标
+void gameTick(uint32_t now) {
+  if (gameSub == GS_REWARD) { if (now >= gameTimer) gameNext(now); return; }
+  if (gamePendingSay && dataRemaining == 0 && !M5Cardputer.Speaker.isPlaying(0)) {  // 错误提示放完 → 念按到的键
+    char k = gamePendingSay; gamePendingSay = 0; gameSay(k); return;
+  }
+  if (gameWrong && now >= gameHintUntil) { gameWrong = 0; gameDraw(now); }
+  if (!gamePendingSay && now >= gameRepromptAt) { gameSay(gameTarget); gameRepromptAt = now + GAME_REPROMPT_MS; }
+}
+
 void handleKeys() {
   if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
   if (!nightMode) setBright(BRIGHT_ON);               // 夜间模式不点亮(按键只放音)
@@ -1605,6 +1757,7 @@ void handleKeys() {
     return;                                             // Fn + 其它键 = 忽略
   }
   if (state == ST_SETTINGS) { handleSettingsKeys(st); return; }   // 设置菜单:方向键导航
+  if (state == ST_GAME) { gameKey(st); return; }                  // 游戏中:判定 / 切皮(Fn+Del 已在上面拦截=退到设置)
   if (nightMode) {                                    // 夜间模式:普通 Esc/Del → 弹提示(教用户 Fn+Del 进设置改回)
     bool esc = st.del;
     for (auto c : st.word) if (c == '`' || c == 0x1b) esc = true;
@@ -1880,10 +2033,12 @@ void setup() {
   fxBuf = (uint8_t*)malloc(FXCAP);                    // 功能提示音复用缓冲
   screenOffMs = prefs.getUInt("scroff", 30000);
   animFx = prefs.getBool("animfx", true);
-  playMode = prefs.getUChar("playmode", PM_FULL); if (playMode > PM_STEP) playMode = PM_FULL;
+  playMode = prefs.getUChar("playmode", PM_FULL); if (playMode > PM_GAME) playMode = PM_FULL;
+  gameTheme = prefs.getUChar("gtheme", GT_MOLE); if (gameTheme >= GT_COUNT) gameTheme = GT_MOLE;
   // 画风(imgStyle)不再从 NVS 读:由 loadPackFps() 按内容包 pack.txt 的 style= 决定(默认扁平)
   vizMode = prefs.getUChar("viz", 1); if (vizMode > 3) vizMode = 1;   // 数字可视化:默认声波条(不与标题/数字键重影)
-  if (!nightMode) drawIdle();                          // 夜间模式开机保持黑屏
+  if (playMode == PM_GAME && !nightMode) gameStart();  // 上次停在游戏模式 → 开机直接进游戏
+  else if (!nightMode) drawIdle();                     // 夜间模式开机保持黑屏
   lastInteract = millis();                            // 开机待机也起熄屏倒计时
 }
 
@@ -1909,6 +2064,10 @@ void loop() {
         } else { segIdx++; beginSegment(); }           // 连播:顺序播下一段
 
       }
+      break;
+    case ST_GAME:
+      pumpAudio();                                     // 播出题/错键名/祝贺音的流
+      gameTick(millis());
       break;
     case ST_IDLE:
     case ST_PAUSED:
