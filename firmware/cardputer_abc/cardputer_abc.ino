@@ -276,7 +276,11 @@ void pollBattery(uint32_t now) {
   }
   if (!isC && now < chargeStickyUntil) isC = true;              // ③粘着
   lastMv = mv;
-  mvSmooth = (mvSmooth < 0) ? mv : (int)(mvSmooth * 0.8f + mv * 0.2f);   // 平滑,低电判断用
+  // mvSmooth 只在"没放音"时更新:扬声器负载会压低读数,连续放歌会把 EMA 拖到低电阈值下造成误关机;
+  // 放音期间冻结(用播放前的安静值判低电),停播后恢复采样,保护照常起效
+  bool spkLoaded = (state == ST_PLAYING || state == ST_GAP) ||
+                   M5Cardputer.Speaker.isPlaying(0) || M5Cardputer.Speaker.isPlaying(1);
+  if (!spkLoaded) mvSmooth = (mvSmooth < 0) ? mv : (int)(mvSmooth * 0.8f + mv * 0.2f);
   battCharging = isC;
   if (raw >= 0 && raw <= 100) {
     battPct = (battPct < 0) ? raw : (int)(battPct * 0.7f + raw * 0.3f);
@@ -423,8 +427,12 @@ void resolvePack() {
   }
   File d = SD.open(packsBase);
   if (d && d.isDirectory()) {
-    for (File e = d.openNextFile(); e; e = d.openNextFile())
-      if (e.isDirectory()) { packRoot = packsBase + "/" + baseName(e.name()); d.close(); return; }
+    for (File e = d.openNextFile(); e; e = d.openNextFile()) {
+      String n = baseName(e.name());
+      if (e.isDirectory() && n[0] != '_' && n[0] != '.') {   // 兜底也跳过 _game/_fx 等辅助目录(断电打断 applyPack 后别把 _game 当包)
+        packRoot = packsBase + "/" + n; d.close(); return;
+      }
+    }
     d.close();
   }
   fatal(("no pack in " + packsBase).c_str());
@@ -1540,6 +1548,10 @@ void changeRow(int dir) {
       nightMode = false; prefs.putBool("night", false);
       uiLang = 0;        prefs.putUChar("lang", 0);
       playMode = PM_FULL; prefs.putUChar("playmode", PM_FULL);
+      gameTheme = GT_MOLE; prefs.putUChar("gtheme", GT_MOLE);
+      // WiFi 凭据必须清:NVS 里是明文密码,"恢复默认"常发生在转手/送人前(隐私;也保证行为=出厂)
+      for (int i = 0; i < WIFI_MAX; i++) { prefs.remove(("wssid" + String(i)).c_str()); prefs.remove(("wpass" + String(i)).c_str()); }
+      prefs.putUChar("wifin", 0); apN = 0; apIdx = -1; ntpTrying = false;
       prefs.remove("style"); loadPackFps();            // 画风清覆盖 → 回内容包默认
       selRow = 0; settingsTop = 0;
       break;
@@ -1571,6 +1583,7 @@ void enterSettings() {
 
 void exitSettings() {
   state = ST_IDLE; curLetter = 0; finaleMode = false; finaleStep = 0;
+  cycleHold = false;                                   // 清逐个模式候命残留:curLetter 已清 0,不清它会以空字母每 40ms 重画=黑屏假死
   frameNo = 0; lastFrame = 0;
   if (nightMode) { setBright(0); return; }             // 夜间优先:屏保持黑(游戏要看屏,夜间不进游戏;与开机路径一致)
   if (playMode == PM_GAME) { gameStart(); return; }    // 选了游戏模式 → 退设置即开玩
@@ -1755,7 +1768,9 @@ void gameTick(uint32_t now) {
     lastBannerMs = now; drawLowBattBanner((lgfx::LovyanGFX*)&M5Cardputer.Display);
   }
   if (gameSub == GS_REWARD) { if (now >= gameTimer) gameNext(now); return; }
-  if (gamePendingSay && dataRemaining == 0 && !M5Cardputer.Speaker.isPlaying(0)) {  // 错误提示放完 → 念按到的键
+  if (gamePendingSay && dataRemaining == 0
+      && !M5Cardputer.Speaker.isPlaying(0) && !M5Cardputer.Speaker.isPlaying(1)) {  // 错误提示放完 → 念按到的键
+    // 通道 1 也要等:兜底音(ding/琶音)走 playWav(ch1)/tone,只看 ch0 会立即触发导致叠音失序
     char k = gamePendingSay; gamePendingSay = 0; gameSay(k); return;
   }
   if (gameWrong && now >= gameHintUntil) { gameWrong = 0; gameDraw(now); }
