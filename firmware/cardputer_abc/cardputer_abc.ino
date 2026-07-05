@@ -431,6 +431,7 @@ void loadPackFps() {                                 // 读 pack.txt:帧率 + �
     f.readStringUntil('\n');                         // 第1行=显示名,跳过
     while (f.available()) {
       String l = f.readStringUntil('\n'); l.trim(); if (l.length() == 0) continue;
+      if (l.startsWith("name")) continue;             // name-en=/name-zh= 多语言显示名,packDisplayName 读
       if (l.startsWith("style=")) { char s = l.charAt(6); packStyle = (s == 'A' || s == 'a') ? 'A' : 'B'; }
       else { int eq = l.indexOf('='); int fps = (eq >= 0 ? l.substring(eq + 1) : l).toInt();  // fps=N 或裸数字
              if (fps >= 1 && fps <= 60) frameMs = 1000 / fps; }
@@ -1230,15 +1231,22 @@ void navSeg(int dir) {
 }
 
 // ---------- 设置菜单(家长用) ----------
-// 包的显示名:读 /packs/<dir>/pack.txt 第一行;没有就用目录名
+// 包的显示名:pack.txt 第1行=默认名;可选 name-en=/name-zh= 行按界面语言覆盖;都没有用目录名。
+// 例:第1行"美音·教学" + "name-en=US Teaching" → 中文UI显前者,英文UI显后者(防中文名在ASCII字体下乱码)
 String packDisplayName(const String& dir) {
   File f = SD.open(packsBase + "/" + dir + "/pack.txt");
+  String def = "", en = "", zh = "";
   if (f && !f.isDirectory()) {
-    String s = f.readStringUntil('\n'); f.close(); s.trim();
-    if (s.length()) return s;
+    def = f.readStringUntil('\n'); def.trim();
+    while (f.available()) {
+      String l = f.readStringUntil('\n'); l.trim();
+      if (l.startsWith("name-en=")) en = l.substring(8);
+      else if (l.startsWith("name-zh=")) zh = l.substring(8);
+    }
   }
   if (f) f.close();
-  return dir;
+  String pick = uiLang ? (zh.length() ? zh : def) : (en.length() ? en : def);
+  return pick.length() ? pick : dir;
 }
 
 // 扫描 /packs/ 下所有内容包目录(跳过 _/. 开头,如 _fx 之类)
@@ -1489,7 +1497,10 @@ void drawSettings() {       // 交互菜单:↑↓ 移动,◀/▶ 改值/打开,
     d.setTextColor(sel ? TFT_GREEN : TFT_YELLOW, TFT_BLACK);
     if (sel) d.drawString(">", 2, y);                    // 选中光标
     d.drawString(labels[i], 14, y);                      // 标签列(左对齐)
-    d.drawString(values[i], 120, y);                     // 值列(固定 X,整齐成一竖列)
+    bool cjkVal = false;                                 // 值含非ASCII(如用户包的中文名)→ 英文UI也临时切CJK字体防乱码
+    for (size_t k = 0; k < values[i].length(); k++) if ((uint8_t)values[i][k] >= 0x80) { cjkVal = true; break; }
+    if (cjkVal && !uiLang) { d.setFont(&fonts::efontCN_16); d.drawString(values[i], 120, y); setMenuFont(&d); }
+    else d.drawString(values[i], 120, y);                // 值列(固定 X,整齐成一竖列)
     y += 15;
   }
   if (SET_ROWS > SET_VIS) { int bx = 232, t = 24, h = 88; d.drawRect(bx, t, 4, h, TFT_DARKGREY);
