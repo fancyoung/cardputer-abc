@@ -174,8 +174,7 @@ uint32_t hintUntil   = 0;        // 夜间模式提示显示截止时刻(到点�
 int      battPct       = -1;     // -1 = 尚未采样;之后 0..100
 bool     battCharging  = false;
 uint32_t battReadMs    = 0;
-bool     lowBattWarned = false;  // 已提示过"电量低"?(回充上去再重置)
-uint32_t lowWarnUntil  = 0;      // 屏中央提示截止时刻
+bool     lowBattWarned = false;  // 已提示过"电量低"?(回充上去再重置;提示=底部横幅,由 lowBattAt 驱动)
 int      mvSmooth      = -1;     // 平滑电池电压 mV(EMA,低电保护判断用,抗负载瞬跌)
 uint32_t lowBattAt     = 0;      // 首次进入低电(非充电)时刻,0=未进入;缓冲计时基准
 uint8_t  uiLang      = 0;        // 界面语言:0=English 1=中文(存 NVS "lang")
@@ -268,8 +267,11 @@ void pollBattery(uint32_t now) {
   int mv  = M5.Power.getBatteryVoltage();
   bool isC = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
   if (!isC && mv > 4050) isC = true;                            // ①高压
-  // ②上升(放宽阈值到 10mV;避开 ST_PLAYING → GAP 转换时的负载释放跃升假阳性)
-  if (!isC && lastMv > 0 && mv - lastMv > 10 && state != ST_PLAYING && state != ST_GAP) {
+  // ②上升(放宽阈值到 10mV;避开放音负载释放的跃升假阳性——游戏也放音,同样要排除,
+  //   否则低电玩游戏会被误判"充电中"而压制低电保护 90s,恰好废掉最需要它的场景)
+  if (!isC && lastMv > 0 && mv - lastMv > 10
+      && state != ST_PLAYING && state != ST_GAP && state != ST_GAME
+      && !M5Cardputer.Speaker.isPlaying(0)) {
     isC = true; chargeStickyUntil = now + 90000;                // 拉长粘着到 90s
   }
   if (!isC && now < chargeStickyUntil) isC = true;              // ③粘着
@@ -283,7 +285,7 @@ void pollBattery(uint32_t now) {
     if (battPct < 0) battPct = 0; if (battPct > 100) battPct = 100;
   }
   if (!battCharging && battPct >= 0 && battPct < 10 && !lowBattWarned) {
-    lowBattWarned = true; lowWarnUntil = now + 5000;
+    lowBattWarned = true;
     logWrite("\"ev\":\"lowbatt\",\"pct\":" + String(battPct));
   } else if (battPct >= 20) {
     lowBattWarned = false;
@@ -302,19 +304,23 @@ bool shouldShowBattery() {
   return !letterPlaying;
 }
 
+// 低电紧急横幅:无视 shouldShowBattery(玩字母/游戏时也要提示),盖在屏底(不遮中间大字母);菜单/熄屏不叠。
+// 独立成函数:常规画面走 drawBatteryInto 自动带上;游戏画面事件驱动,由 gameDraw/gameTick 直画 Display。
+void drawLowBattBanner(lgfx::LovyanGFX* g) {
+  if (!(lowBattAt && curBright != 0 && state != ST_SETTINGS && pickKind == 0)) return;
+  int W = g->width(), H = g->height(), bh = 22, by = H - bh;
+  g->fillRect(0, by, W, bh, ((millis() / 600) & 1) ? TFT_RED : (uint16_t)0x6000);     // 慢闪红
+  if (uiLang) g->setFont(&fonts::efontCN_16); else g->setFont(&fonts::Font2);
+  g->setTextColor(TFT_WHITE); g->setTextDatum(middle_center);
+  g->drawString(T("Low battery - charge!", "电量低,请充电"), W / 2, by + bh / 2 - 1);
+  g->setTextDatum(top_left);
+}
+
 // 画进传入的 canvas(与主帧一起 pushSprite → 一次成帧,无闪烁)。
 // UI 简洁化(2026-06-26):平时只画电池图标 + 填充比例,不显数字;精确 % 进设置菜单末行「电量」看。
 // 颜色本身表达充电/低电状态:青=充电、白=正常、黄<30%、红闪<10%。
 void drawBatteryInto(lgfx::LovyanGFX* g) {
-  // 低电紧急横幅:无视 shouldShowBattery(玩字母时也要提示),盖在屏底(不遮中间大字母);菜单/熄屏不叠。
-  if (lowBattAt && curBright != 0 && state != ST_SETTINGS && pickKind == 0) {
-    int W = g->width(), H = g->height(), bh = 22, by = H - bh;
-    g->fillRect(0, by, W, bh, ((millis() / 600) & 1) ? TFT_RED : (uint16_t)0x6000);   // 慢闪红
-    if (uiLang) g->setFont(&fonts::efontCN_16); else g->setFont(&fonts::Font2);
-    g->setTextColor(TFT_WHITE); g->setTextDatum(middle_center);
-    g->drawString(T("Low battery - charge!", "电量低,请充电"), W / 2, by + bh / 2 - 1);
-    g->setTextDatum(top_left);
-  }
+  drawLowBattBanner(g);
   if (!shouldShowBattery() || battPct < 0) return;
   bool showLow = !battCharging && battPct < 30;
   if (!battCharging && !showLow) return;
@@ -1566,9 +1572,9 @@ void enterSettings() {
 void exitSettings() {
   state = ST_IDLE; curLetter = 0; finaleMode = false; finaleStep = 0;
   frameNo = 0; lastFrame = 0;
-  if (playMode == PM_GAME) { gameStart(); return; }   // 选了游戏模式 → 退设置即开玩
-  if (nightMode) setBright(0);                         // 夜间模式:退设置即熄屏
-  else drawIdle();
+  if (nightMode) { setBright(0); return; }             // 夜间优先:屏保持黑(游戏要看屏,夜间不进游戏;与开机路径一致)
+  if (playMode == PM_GAME) { gameStart(); return; }    // 选了游戏模式 → 退设置即开玩
+  drawIdle();
 }
 
 // 切包:写 active.txt(先删再写)+ 重载包级资源。不显 OK/不退出(菜单里原地切)
@@ -1678,6 +1684,7 @@ void gameDraw(uint32_t now) {
     if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString("按这个字母!", 120, 118); }
     else { d.setFont(&fonts::FreeSansBold9pt7b); d.drawString("press this letter!", 120, 120); }
   }
+  drawLowBattBanner((lgfx::LovyanGFX*)&d);             // 低电时游戏也要能看到"请充电"(否则缓冲一到=毫无预兆黑屏)
 }
 
 // 出一道题:念目标字母名 + 画屏 + 排重念计时
@@ -1739,8 +1746,14 @@ void gameKey(Keyboard_Class::KeysState& st) {
   }
 }
 
-// 每帧:庆祝到点进下一题;方向提示过期清掉;久未按对重念目标
+// 每帧:庆祝到点进下一题;方向提示过期清掉;久未按对重念目标;低电横幅周期刷新
 void gameTick(uint32_t now) {
+  // 游戏画面事件驱动,横幅动画/中途触发要自己刷(600ms 与慢闪节奏一致);音量提示等 flashMsg 过期后也要把画面拿回来
+  static uint32_t lastBannerMs = 0;
+  if (volOverlayUntil && now >= volOverlayUntil) { volOverlayUntil = 0; gameDraw(now); }
+  if (lowBattAt && curBright != 0 && now - lastBannerMs >= 600 && now >= volOverlayUntil) {
+    lastBannerMs = now; drawLowBattBanner((lgfx::LovyanGFX*)&M5Cardputer.Display);
+  }
   if (gameSub == GS_REWARD) { if (now >= gameTimer) gameNext(now); return; }
   if (gamePendingSay && dataRemaining == 0 && !M5Cardputer.Speaker.isPlaying(0)) {  // 错误提示放完 → 念按到的键
     char k = gamePendingSay; gamePendingSay = 0; gameSay(k); return;
@@ -2037,6 +2050,9 @@ void setup() {
         String s = wf.readStringUntil('\n'); s.trim();
         String p = wf.readStringUntil('\n'); p.trim();
         if (!s.length()) break;
+        bool dup = false;                              // 去重:NVS 已有同名 SSID 就跳过——否则每次开机叠加,
+        for (int i = 0; i < apN; i++) if (apSsid[i] == s) { dup = true; break; }   // 一次 saveWifiCreds 就把重复写死,6 槽被占满且删除会"复活"
+        if (dup) continue;
         apSsid[apN] = s; apPass[apN] = p; apN++;
       }
       wf.close();
