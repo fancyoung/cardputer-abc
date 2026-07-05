@@ -87,7 +87,7 @@ IDLE ──字母键──> 扫描字母目录.wav列表 → 打开流(SD 流式
 
 ## SD 卡布局
 
-见 `assets-spec.md`(权威版)。要点:`/packs/<包名>/<字母>/NN-xxx.wav` + `img1..3.jpg`,`/packs/active.txt` 选包。
+要点:`/packs/<包名>/<字母>/NN-xxx.wav` + `img1..3.jpg`,`/packs/active.txt` 选包(权威版见内部管线文档 assets-spec.md,不随公开仓分发;公开格式说明见 README)。
 
 ## 屏幕
 

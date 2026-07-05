@@ -18,7 +18,7 @@ It started as a music player. I loaded this little M5Cardputer with custom kids'
 
 A single-file Arduino firmware for the **M5Stack Cardputer-ADV** that turns its 56-key keyboard into a toddler-proof learning toy. The design rule: **every key makes a sound** — a 3-year-old mashing keys must never hit silence.
 
-Two modes share one device:
+Three ways to play share one device:
 
 - **ABC mode (letter keys A–Z)** — press a letter → it plays that letter's short phonics song (letter name ×2 + phonics ×3 + words), while the screen:
   1. writes the letter **stroke by stroke** (uppercase then lowercase, Hershey vector font),
@@ -26,6 +26,8 @@ Two modes share one device:
   3. plays a per-word **motion** animation, then an **effect** animation on the 3-beat action words (bite ×3, siren ×3, …),
   4. ends with an ~8s group photo → slow rainbow standby screen + a peeking **standby face**.
   - Any new letter key interrupts instantly (the core experience for a key-mashing toddler).
+  - Two play styles, switchable in settings: **Full** (play everything) or **Step** (one segment per press — same key advances name → phonics → words).
+- **Game mode (v1.2)** — the device asks for a letter (big glyph + spoken name), the child finds the key. Correct → congrats sound + streak counter; wrong → the pressed key's name is spoken and a left/right hint appears (**zero-penalty** — a miss becomes a mini-lesson). Three visual skins (mole / shoot / drive), switch live with `◀ ▶`. Re-prompts once after 4 s, then goes quiet. Enable via Settings → mode → Game. Works best with an atom pack (e.g. `us-teach`).
 - **Music-player mode (number keys 0–9)** — each digit plays a folder `/audio/<n>/` of your own audio (`mp3 / wav / m4a / aac / flac / ogg / opus`). MP3 is decoded on-device with libhelix. Shows the embedded **cover art** (ID3 APIC, or a `cover.jpg` fallback) + **title** (ID3 tag or filename) + a switchable FFT **visualizer** (spectrum / radial spectrum / breathing orb / none). `◀ ▶` skip tracks.
 
 Non-letter keys give a quick **"ding"** on a separate audio channel — feedback without interrupting playback.
@@ -39,7 +41,8 @@ Non-letter keys give a quick **"ding"** on a separate audio channel — feedback
 - **Night mode (eye-care / bedtime).** The screen stays off and any key just plays audio; re-open the settings menu to switch back.
 - **English / Chinese UI.** Switch the whole settings interface language on-device (CJK font built in).
 - **FFT music visualizers.** A self-contained 256-point FFT drives a real spectrum, a radial spectrum, or a breathing orb.
-- **Power saving.** After a song ends the backlight dims, then turns off; any key wakes it. A standby face peeks out and gets drowsy before sleep.
+- **Power management (v1.2).** State-aware screen-off (3 min while playing — audio keeps going; 30 s idle), **deep sleep** after 15 min (µA-level; wake with the power button), a battery icon with ⚡ while charging, and **low-battery protection** (banner below ~10%, auto-shutdown below ~3% to prevent deep discharge).
+- **Usage log for parents (v1.2).** Every keypress + game attempt is appended as JSONL to `/cardputer-abc/log.jsonl`; optional on-device WiFi + NTP give real timestamps.
 
 ## Hardware
 
@@ -60,13 +63,13 @@ Non-letter keys give a quick **"ding"** on a separate audio channel — feedback
 | Letter A–Z | Play that letter (interruptible by any new letter) |
 | Space / Enter | Pause / resume |
 | `=` / `-` or `[` / `]` | Volume up / down |
-| `,` (◀) / `/` (▶) | Previous / next letter — or previous / next track in player mode |
+| `,` (◀) / `/` (▶) | Previous / next letter — next track in player mode — switch skin in game mode |
 | Number `0`–`9` | Play music folder `/audio/<n>/` |
 | **Fn + Backspace** (or **Fn + ?**) | Open settings menu (two opposite-corner keys — a toddler can't hit both one-handed) |
 | Fn + V | Quick-cycle the player visualizer |
 | Any other key | "ding" |
 
-**Settings menu** (navigate with `;`▲ `.`▼; **Enter** selects/activates; Backspace exits; everything persists to NVS): language (EN/中文) · content pack · art style · motion fx · **night mode** · player visualizer · screen-off timeout · USB drive mode · SD info · restore defaults. List choices (content pack, language) open a popup picker; night mode / motion fx open an explainer dialog.
+**Settings menu** (navigate with `;`▲ `.`▼; **Enter** selects/activates; Backspace exits; everything persists to NVS): language (EN/中文) · content pack · art style · motion fx · **mode (Full / Step / Game)** · **night mode** · player visualizer · screen-off timeout · WiFi · time sync · USB drive mode · SD info · restore defaults · battery %. List choices open a popup picker; toggles open an explainer dialog.
 
 ## Build & flash
 
@@ -75,16 +78,17 @@ Arduino IDE or `arduino-cli`, board package **`m5stack:esp32`**, library **M5Car
 ```bash
 # USBMode=default enables USB-drive (MSC) mode; UploadMode=cdc does a 1200bps-touch
 # reset under TinyUSB so you don't have to press BOOT.
+# PartitionScheme=huge_app is REQUIRED since v1.2 (the WiFi stack doesn't fit the default 1.2MB app partition).
 arduino-cli compile \
-  --fqbn m5stack:esp32:m5stack_cardputer:USBMode=default,UploadMode=cdc \
+  --fqbn m5stack:esp32:m5stack_cardputer:PSRAM=disabled,PartitionScheme=huge_app,USBMode=default,UploadMode=cdc \
   firmware/cardputer_abc
 
 arduino-cli upload -p <PORT> \
-  --fqbn m5stack:esp32:m5stack_cardputer:USBMode=default,UploadMode=cdc \
+  --fqbn m5stack:esp32:m5stack_cardputer:PSRAM=disabled,PartitionScheme=huge_app,USBMode=default,UploadMode=cdc \
   firmware/cardputer_abc
 ```
 
-The board has no PSRAM, so leave PSRAM disabled (the default for this board definition). No toolchain? Flash via **M5Burner** instead — see `docs/publish/m5burner.md` for the prebuilt-binary recipe.
+The board has no PSRAM, so leave PSRAM disabled. No toolchain? Flash via **M5Burner** instead.
 
 ## Getting content onto the SD card
 

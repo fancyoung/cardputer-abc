@@ -5,7 +5,7 @@
  *   前 INTRO_MS(念字母名/发音): 大字母 平滑换色 + 弹跳 + 跟响度脉动
  *   之后(单词/唱段):           轮换 [字母, 图1..imgN],切换跟随音乐重音(响度峰值)
  * 控制: 字母键播放(可打断) / 空格 暂停继续 / =、- 音量(屏显音量条) / 其它键 "叮"
- * 结束后: 合影 ~8s → 慢速彩虹待机屏 + 调暗背光 → 歌曲播完满 60s(含合影)熄背光省电;任意键秒唤醒(按键也重置 60s)
+ * 结束后: 合影 ~8s → 慢速彩虹待机屏 + 调暗背光 → 空闲 30s 熄背光(播放中 3min);15min 无按键深睡(电源键唤醒)
  *
  * 板子: M5Stack Cardputer-Adv (ESP32-S3FN8, 8MB Flash, 无 PSRAM); PSRAM=Disabled
  * 编译/刷机 FQBN: m5stack:esp32:m5stack_cardputer:USBMode=default,UploadMode=cdc
