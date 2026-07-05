@@ -145,7 +145,9 @@ uint16_t gameStreak  = 0;        // 连对数
 uint32_t gameRepromptAt = 0;     // 下次重念目标的时刻(久未按对的脚手架)
 uint32_t gameHintUntil  = 0;     // 方向提示显示到期
 uint32_t gameTimer      = 0;     // 庆祝结束 → 下一题的时刻
-static const uint32_t GAME_REPROMPT_MS = 5000;
+uint8_t  gameReprompts  = 0;     // 本题已自动重念次数(上限 GAME_REPROMPT_MAX,防无人时无限报字母)
+static const uint32_t GAME_REPROMPT_MS  = 4000;  // 首次重念等 4s(别太久)
+static const uint8_t  GAME_REPROMPT_MAX = 1;     // 只自动重念 1 次,再没反应就安静(交给熄屏/深睡)
 // 字母在键盘上的横向列(0=最左 9=最右),给"在你左边/右边"的方向提示;QWERTY 物理布局近似
 static const uint8_t GAME_KEYCOL[26] = {0,4,2,2,2,3,4,5,7,6,7,8,6,5,8,9,0,3,1,4,6,3,1,1,5,0};
 // ---- 使用数据记录 + WiFi 预置:本应用 SD 数据统一收进 APP_DIR(不污染卡根,跟别的固件分得清)----
@@ -1681,6 +1683,7 @@ void gameDraw(uint32_t now) {
 // 出一道题:念目标字母名 + 画屏 + 排重念计时
 void gamePrompt(uint32_t now) {
   gameSub = GS_WAIT; gameWrong = 0; gameHintUntil = 0; gamePendingSay = 0;
+  gameReprompts = 0;
   gameRepromptAt = now + GAME_REPROMPT_MS;
   gameSay(gameTarget);
   gameDraw(now);
@@ -1712,6 +1715,7 @@ void gameStart() {
 // 游戏内按键:◀▶ 切皮;字母键判定(对=奖励,错=念错键名+左右提示,零惩罚);全埋点
 void gameKey(Keyboard_Class::KeysState& st) {
   uint32_t now = millis();
+  gameReprompts = 0;                                  // 娃有动作=重新投入,重念配额重置(含答错后的教学重念)
   for (auto c : st.word) {
     if (c == ',') { gameTheme = (gameTheme + GT_COUNT - 1) % GT_COUNT; prefs.putUChar("gtheme", gameTheme); gameDraw(now); return; }
     if (c == '/' || c == '.') { gameTheme = (gameTheme + 1) % GT_COUNT; prefs.putUChar("gtheme", gameTheme); gameDraw(now); return; }
@@ -1742,7 +1746,10 @@ void gameTick(uint32_t now) {
     char k = gamePendingSay; gamePendingSay = 0; gameSay(k); return;
   }
   if (gameWrong && now >= gameHintUntil) { gameWrong = 0; gameDraw(now); }
-  if (!gamePendingSay && now >= gameRepromptAt) { gameSay(gameTarget); gameRepromptAt = now + GAME_REPROMPT_MS; }
+  if (!gamePendingSay && now >= gameRepromptAt) {     // 自动重念:限 GAME_REPROMPT_MAX 次,没人理就安静(交给熄屏/深睡)
+    if (gameReprompts < GAME_REPROMPT_MAX) { gameReprompts++; gameSay(gameTarget); }
+    gameRepromptAt = now + GAME_REPROMPT_MS;
+  }
 }
 
 void handleKeys() {
@@ -2085,8 +2092,9 @@ void loop() {
     case ST_SETTINGS: break;
   }
   updateDisplay();
-  // 设置菜单/暂停屏 updateDisplay 早退,熄屏也会被跳过 → 在 loop 层补一条通用熄屏检查
-  if ((state == ST_SETTINGS || state == ST_PAUSED) && screenOffMs > 0 && curBright != 0
+  // 设置菜单/暂停屏/游戏 updateDisplay 早退(静态/事件驱动画面),熄屏也会被跳过 → loop 层补通用熄屏检查。
+  // 游戏:重念限次后安静,这里到点熄屏(画面保留,任意键亮回),15min 深睡兜底照常。
+  if ((state == ST_SETTINGS || state == ST_PAUSED || state == ST_GAME) && screenOffMs > 0 && curBright != 0
       && millis() - lastInteract > screenOffMs) setBright(0);
   pollBattery(millis());
 
