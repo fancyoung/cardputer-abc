@@ -2,6 +2,30 @@
 
 All notable changes to the Cardputer-ABC firmware.
 
+## v1.3.0 — 2026-07-19
+
+Game mode grows from one fixed prompt into five, and a long-standing intermittent
+"no SD card" bug is fixed at the root.
+
+### Fixed
+- **Intermittent "no SD card" when a Cap LoRa-1262 is attached** — the LoRa SX1262 shares the SD card's SPI bus (SCK 40 / MISO 39 / MOSI 14) and is told apart only by chip-select. This firmware never initialises LoRa, so its NSS (GPIO 5) floated at boot; whenever it floated low the radio was selected and drove MISO during SD traffic, corrupting the card's replies. The pin is now driven **high** before the SPI bus is touched. Harmless when no LoRa cap is fitted. Full write-up: [`docs/sd-mount-lora-spi-conflict.md`](docs/sd-mount-lora-spi-conflict.md).
+- **A single flaky SD mount no longer bricks the boot** — `SD.begin()` was tried once and, on failure, dropped straight into an infinite error loop. It now retries across 3 rounds × 4 speeds (25/16/10/4 MHz), calling `SD.end()` between attempts. A successful boot costs nothing extra; only failures spend time (~1 s worst case). Lower speeds are functionally fine (audio needs ~48 KB/s).
+- **Streak counter was not a streak** — it only ever incremented on a correct answer and was never reset by a wrong one, so it silently counted cumulative correct answers. Now split into three independent counters shown top-right: **correct**, **wrong**, and a true **streak** that only advances on a first-try-clean answer and resets to 0 the moment a wrong key is pressed.
+
+### Added
+- **Five game prompt modes** (Settings → *game prompt*) — the prompt axis is now a table: **See+Hear** (letter shown + name spoken, the previous behaviour), **Hear only**, **Letter+Pic**, **Word+Pic**, **Word only**. The last two speak a word (e.g. "apple") and the child presses its **first letter**.
+- **Cross-pack word images** — picture modes borrow illustrations from any pack that has them (e.g. `us-kid`) while audio always comes from the current pack, so a teaching pack without art still gets pictures. Audio never crosses packs (voice consistency); images may.
+- **Capability probing** — at game start the firmware checks what the current card/pack can actually do (word audio? word images?) and hides prompt modes it cannot serve, silently falling back if a stored mode becomes unavailable after a card or pack swap.
+- **SD diagnostics** — Settings → *SD info* now shows the speed the card actually mounted at, flagged `(degraded)` below 25 MHz (a direct signal of a marginal card or dirty contacts). Boot also logs each mount attempt over serial, and probes the card with a raw SPI `CMD0` if every attempt fails, to separate "card not responding at all" from "card responds but won't initialise".
+
+### Changed
+- **Hints are earned, not waited out** — in the letter-hidden modes the answer used to appear automatically after 4 s of silence, which rewarded waiting and undermined exactly the skill those modes train (listening, and letter-sound mapping). Silence now only re-plays the prompt; the letter is revealed after **2 wrong presses**, and the first wrong press shows a direction arrow only, without leaking the letter.
+- **A wrong key is no longer spoken aloud** — the pressed key's name used to be read out. Temporarily disabled pending a rethink; the gentle "oops" cue and on-screen direction hint remain.
+
+### Notes
+- **Content-pack format is unchanged** — existing SD cards work as-is. The word-picture modes use art that shipped with `us-kid`; nothing needs regenerating.
+- Game mode is still at its best on an atom pack such as `us-teach` (per-letter `10-name.wav` and word audio). On a song-only pack the word modes are correctly hidden rather than failing.
+
 ## v1.2.0 — 2026-06-27
 
 Everything accumulated since v1.1.0: game mode, a second play mode, usage logging,

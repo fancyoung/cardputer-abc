@@ -1,5 +1,5 @@
 /*
- * Cardputer-Adv ABC 早教游戏 v1.2.0
+ * Cardputer-Adv ABC 早教游戏 v1.3.0
  *
  * 按字母键播放该字母音频;画面分两段 + 音频驱动:
  *   前 INTRO_MS(念字母名/发音): 大字母 平滑换色 + 弹跳 + 跟响度脉动
@@ -32,6 +32,12 @@
 #define SD_SPI_MISO_PIN 39
 #define SD_SPI_MOSI_PIN 14
 #define SD_SPI_CS_PIN   12
+// Cap LoRa-1262(SX1262)与 SD 共用同一条 SPI 总线(SCK40/MISO39/MOSI14),只靠各自片选区分。
+// 本固件不用 LoRa,从不初始化它 → 若机器插着 LoRa Cap,NSS 开机后浮空;一旦浮成低电平,
+// SX1262 就被选中、跟着 SD 的时钟往 MISO 上吐数据,冲掉 SD 应答 → 间歇性"找不到 SD 卡"。
+// 对策:碰 SPI 之前先把 NSS 拉高(取消选中)。没插 LoRa 时这两行也完全无害。
+#define LORA_NSS_PIN    5
+uint32_t sdMountHz = 0;          // 实际挂载成功的 SPI 速率(0=未挂载);低于 25M = 卡/触点 marginal,设置里"SD 卡信息"可见
 
 static const uint32_t SEG_GAP_MS    = 350;
 static const uint32_t INTRO_MS      = 6000;   // 写字 showcase 总时长
@@ -141,15 +147,43 @@ char     gameTarget  = 0;        // 当前目标字母
 char     gameWrong   = 0;        // 最近按错的键(画方向提示用,0=无)
 char     gamePendingSay = 0;     // 待播:错误提示音放完后再念这个键名(0=无),把"错"变顺带认字
 uint8_t  gameSub     = GS_WAIT;  // 子状态:等按 / 庆祝中
-uint16_t gameStreak  = 0;        // 连对数
+uint16_t gameStreak  = 0;        // 连对数(一次过=本题零错才 +1;任何一次按错清零)
+uint16_t gameCorrect = 0;        // 本局累计答对题数(不论中途错几次,答对就 +1)
+uint16_t gameWrongTotal = 0;     // 本局累计按错次数
 uint32_t gameRepromptAt = 0;     // 下次重念目标的时刻(久未按对的脚手架)
 uint32_t gameHintUntil  = 0;     // 方向提示显示到期
 uint32_t gameTimer      = 0;     // 庆祝结束 → 下一题的时刻
 uint8_t  gameReprompts  = 0;     // 本题已自动重念次数(上限 GAME_REPROMPT_MAX,防无人时无限报字母)
+uint8_t  gameWrongCount = 0;     // 本题累计按错次数(隐字母档:够 GAME_REVEAL_MISSES 次才亮字母;新题清零)
 static const uint32_t GAME_REPROMPT_MS  = 4000;  // 首次重念等 4s(别太久)
 static const uint8_t  GAME_REPROMPT_MAX = 1;     // 只自动重念 1 次,再没反应就安静(交给熄屏/深睡)
+static const uint8_t  GAME_REVEAL_MISSES = 2;    // 隐字母档:按错到这么多次才亮出目标字母(把提示绑在"努力"上,不奖励被动等待);调这一个数即可
 // 字母在键盘上的横向列(0=最左 9=最右),给"在你左边/右边"的方向提示;QWERTY 物理布局近似
 static const uint8_t GAME_KEYCOL[26] = {0,4,2,2,2,3,4,5,7,6,7,8,6,5,8,9,0,3,1,4,6,3,1,1,5,0};
+// ---- 出题配方(轴一):给什么提示。表驱动,加一行=加一个出题模式。详见 docs/game-modes-v2-design.md ----
+enum GAud : uint8_t { GA_NAME, GA_WORD };            // 出题念什么:字母名 / 单词
+struct PromptRecipe { bool showLetter; bool showImg; GAud aud; const char *en, *zh; };
+static const PromptRecipe GPROMPTS[] = {
+  { true,  false, GA_NAME, "See+Hear",   "看字母听音" },   // GP0=现状(默认)
+  { false, false, GA_NAME, "Hear only",  "只听字母音" },   // GP1 去视觉拐杖
+  { true,  true,  GA_NAME, "Letter+Pic", "字母音+配图" },  // GP2 过渡档(需图)
+  { false, true,  GA_WORD, "Word+Pic",   "单词音+配图" },  // GP3 念词+配图找首字母(需图+词音)
+  { false, false, GA_WORD, "Word only",  "只听单词音" },   // GP4 最难:纯听词找首字母
+};
+static const uint8_t GP_COUNT = sizeof(GPROMPTS) / sizeof(GPROMPTS[0]);
+// 每字母哪些词号(1..3)真正以该字母开头 → 词→首字母游戏(GA_WORD)只从这些里选。位0=word1 位1=word2 位2=word3。
+// 源=tools/fetch_images.py 的 WORDS(改词表要同步这张表);仅 X 例外:word1="box" 是 X 音不是首字母,故 0b110。
+static const uint8_t GWORD_OK[26] = {
+  7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,6,7,7   // A..W=7, X=6, Y,Z=7
+};
+uint8_t  gamePrompt_ = 0;         // 当前出题配方(存 NVS "gprompt")
+uint8_t  gameWordIdx = 0;         // 词模式选中的词号 1..3(0=念字母名);埋点用
+bool     gameReveal  = false;     // 本题脚手架:隐字母配方按错够 GAME_REVEAL_MISSES 次才亮出目标字母(下一题复位;被动等待不触发)
+bool     gCanWord    = false;     // 能力探测:当前包有单词音原子(30-word1.wav)吗
+bool     gImgAvail   = false;     // 能力探测:有无单词图能力(gImgPack 非空)
+String   gImgPack    = "";        // 供图的包 slug(优先当前包,否则跨包借 us-kid);音频不跨包、图可跨包
+String   gameImg     = "";        // 本题解析出的单词图路径(""=不显图),音图同源(与念的词同一词号)
+// 注:gPromptOk() 等游戏函数定义放在下方游戏区(FaceExpr 枚举之后),避免 Arduino 自动原型插到类型定义之前(见 setBright 前注释)
 // ---- 使用数据记录 + WiFi 预置:本应用 SD 数据统一收进 APP_DIR(不污染卡根,跟别的固件分得清)----
 // 注:/packs /audio 是已有的用户内容,暂不动(挪了破坏现有卡);只把本次新增的日志/wifi 收进来。改名只需改这一行。
 static const char* APP_DIR = "/cardputer-abc";
@@ -184,7 +218,7 @@ uint8_t  dlgKind     = 0;        // 开关弹窗:0=夜间 1=动效
 bool     dlgVal      = false;    // 开关弹窗的待定值
 int      pickSel     = 0, pickTop = 0;
 std::vector<String> pickOpts;    // 当前弹窗选项
-static const int SET_ROWS = 14;  // 设置项总数(末行=电量,只读)
+static const int SET_ROWS = 15;  // 设置项总数(末行=电量,只读)
 static const int SET_VIS  = 6;   // 同屏显示行数(其余滚动)
 // T()/setMenuFont() 的定义在 setBright() 之后(FaceExpr 枚举之后),避免 Arduino 自动原型插到类型定义之前
 int      selRow      = 0;        // 设置菜单光标行(◀▶ 移动,Enter 改)
@@ -369,6 +403,27 @@ void fatal(const char* msg) {
   d.setTextDatum(middle_center); d.setTextColor(TFT_RED, TFT_BLACK);
   d.drawString(msg, d.width() / 2, d.height() / 2);
   while (true) delay(100);
+}
+
+// 诊断:用最原始的 SPI 时序问卡一句 CMD0(GO_IDLE_STATE),判断卡在电气上是否应答。
+// 挂载失败时调用,决定性区分两类病因:
+//   resp=0x01 → 卡在、且总线通 → 问题在初始化/文件系统层(格式?驱动状态?)
+//   resp=0xFF → 卡完全没应答   → 接触不良/卡槽/供电/卡本身
+bool sdRawProbe() {
+  SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));   // 初始化必须低速
+  pinMode(SD_SPI_CS_PIN, OUTPUT);
+  digitalWrite(SD_SPI_CS_PIN, HIGH);
+  for (int i = 0; i < 10; i++) SPI.transfer(0xFF);   // ≥74 个空闲时钟,让卡进入 SPI 模式
+  digitalWrite(SD_SPI_CS_PIN, LOW);
+  static const uint8_t cmd0[] = {0x40, 0, 0, 0, 0, 0x95};           // CMD0 + 固定 CRC
+  for (uint8_t i = 0; i < 6; i++) SPI.transfer(cmd0[i]);
+  uint8_t r = 0xFF;
+  for (int i = 0; i < 16 && r == 0xFF; i++) r = SPI.transfer(0xFF); // 等 R1 应答
+  digitalWrite(SD_SPI_CS_PIN, HIGH);
+  SPI.transfer(0xFF);
+  SPI.endTransaction();
+  Serial.printf("[SD] raw CMD0 resp=0x%02X  (0x01=卡在且应答 / 0xFF=完全无应答)\n", r);
+  return r != 0xFF;
 }
 
 uint8_t* loadWholeFile(const String& path, size_t* outSize) {
@@ -1393,7 +1448,11 @@ void openPicker(uint8_t kind) {
   } else if (kind == 2) {                            // 选语言
     pickOpts.push_back("English"); pickOpts.push_back("中文");
     pickSel = uiLang;
-  } else {                                           // 卡信息:数字音频绑定(只读)
+  } else {                                           // 卡信息:挂载速率 + 数字音频绑定(只读)
+    // 挂载速率是卡/触点健康度的直接信号:低于 25M = 曾降速才挂上,提示该清触点或换卡
+    pickOpts.push_back(String(T("SD ", "卡速 ")) + String(sdMountHz / 1000000) + "MHz"
+                       + (sdMountHz && sdMountHz < 25000000 ? T("  (degraded)", "  (已降速)") : ""));
+    size_t audioStart = pickOpts.size();
     for (char c = '0'; c <= '9'; c++) {
       String dir = "/audio/" + String(c);
       if (!SD.exists(dir)) continue;
@@ -1410,7 +1469,7 @@ void openPicker(uint8_t kind) {
       }
       if (cnt) pickOpts.push_back(String(c) + " (" + String(cnt) + "): " + first);   // 数字+数量在前,长文件名只截尾
     }
-    if (pickOpts.empty()) pickOpts.push_back(T("(no /audio content)", "(无 /audio 内容)"));
+    if (pickOpts.size() == audioStart) pickOpts.push_back(T("(no /audio content)", "(无 /audio 内容)"));  // 只看音频行有没有(首行是卡速,恒存在)
     pickSel = 0;
   }
   drawPicker();
@@ -1481,9 +1540,9 @@ void drawSettings() {       // 交互菜单:↑↓ 移动,◀/▶ 改值/打开,
   d.drawString(T("SETTINGS", "设置"), 6, 3);
   setMenuFont(&d);
   String packName = packDirs.empty() ? T("(none)", "(无)") : packDisplayName(curPackDir());
-  String labels[SET_ROWS] = {            // 语言→内容包→画风→动效→模式→夜间→可视化→熄屏→WiFi→时间同步→U盘→卡信息→重置
+  String labels[SET_ROWS] = {            // 语言→内容包→画风→动效→模式→游戏出题→夜间→可视化→熄屏→WiFi→时间同步→U盘→卡信息→重置
     T("language", "语言"), T("pick pack", "内容包"), T("style", "画风"), T("motion fx", "动效"),
-    T("mode", "模式"),
+    T("mode", "模式"), T("game prompt", "游戏出题"),
     T("night mode", "夜间模式"), T("digit viz", "可视化"), T("screen off", "熄屏"),
     T("WiFi", "WiFi"), T("time sync", "时间同步"),
     T("USB drive", "U盘模式"), T("SD info", "SD 卡信息"), T("reset", "恢复默认"),
@@ -1495,6 +1554,7 @@ void drawSettings() {       // 交互菜单:↑↓ 移动,◀/▶ 改值/打开,
     imgStyle == 'A' ? T("pixel", "像素") : T("flat", "扁平"),
     animFx ? T("on", "开") : T("off", "关"),
     playMode == PM_GAME ? T("Game", "游戏") : playMode == PM_STEP ? T("Step", "逐个") : T("Full", "完整"),  // 完整/逐个/游戏
+    uiLang ? GPROMPTS[gamePrompt_].zh : GPROMPTS[gamePrompt_].en,   // 游戏出题配方(◀▶ 循环,跳过缺资产的)
     nightMode ? T("on", "开") : T("off", "关"),
     vizName(),
     screenOffLabel(screenOffMs),
@@ -1534,14 +1594,23 @@ void changeRow(int dir) {
     case 2: imgStyle = (imgStyle == 'A') ? 'B' : 'A'; prefs.putUChar("style", (uint8_t)imgStyle); break;  // 画风(存 NVS 覆盖包默认)
     case 3: openToggleDialog(1); break;                // 动效 → 开关说明弹窗
     case 4: playMode = (playMode + 1) % 3; prefs.putUChar("playmode", playMode); break;  // 模式:完整→逐个→游戏 循环(退设置时若=游戏则进游戏)
-    case 5: openToggleDialog(0); break;                // 夜间模式 → 开关说明弹窗
-    case 6: vizMode = (vizMode + 4 + dir) % 4; prefs.putUChar("viz", vizMode); break;  // 可视化
-    case 7: cycleScreenOff(); break;                   // 熄屏时长
-    case 8: openWifiList(); break;                     // WiFi → 列表子屏(屏上加/删,存 NVS)
-    case 9: startNtp(); drawSettings(); break;         // 时间同步 → 手动发起 NTP(状态见值列)
-    case 10: prefs.putBool("usbmsc", true); delay(120); ESP.restart(); break;   // U 盘模式
-    case 11: openPicker(3); break;                     // SD 卡信息(只读)→ 弹窗
-    case 12:                                           // 恢复默认(不动内容包;画风回包默认)
+    case 5: {                                          // 游戏出题配方:循环到下一个可用配方(缺词音/图的跳过)
+      gameAssetProbe();                                // 按当前包能力判定可用性
+      for (int n = 0; n < GP_COUNT; n++) {             // 最多绕一圈找到可用的(GP0 恒可用兜底)
+        gamePrompt_ = (gamePrompt_ + GP_COUNT + (dir >= 0 ? 1 : -1)) % GP_COUNT;
+        if (gPromptOk(gamePrompt_)) break;
+      }
+      prefs.putUChar("gprompt", gamePrompt_);
+      break;
+    }
+    case 6: openToggleDialog(0); break;                // 夜间模式 → 开关说明弹窗
+    case 7: vizMode = (vizMode + 4 + dir) % 4; prefs.putUChar("viz", vizMode); break;  // 可视化
+    case 8: cycleScreenOff(); break;                   // 熄屏时长
+    case 9: openWifiList(); break;                     // WiFi → 列表子屏(屏上加/删,存 NVS)
+    case 10: startNtp(); drawSettings(); break;        // 时间同步 → 手动发起 NTP(状态见值列)
+    case 11: prefs.putBool("usbmsc", true); delay(120); ESP.restart(); break;   // U 盘模式
+    case 12: openPicker(3); break;                     // SD 卡信息(只读)→ 弹窗
+    case 13:                                           // 恢复默认(不动内容包;画风回包默认)
       animFx = true;     prefs.putBool("animfx", true);
       vizMode = 1;       prefs.putUChar("viz", 1);
       screenOffMs = 30000; prefs.putUInt("scroff", 30000);
@@ -1549,6 +1618,8 @@ void changeRow(int dir) {
       uiLang = 0;        prefs.putUChar("lang", 0);
       playMode = PM_FULL; prefs.putUChar("playmode", PM_FULL);
       gameTheme = GT_MOLE; prefs.putUChar("gtheme", GT_MOLE);
+      gamePrompt_ = 0;   prefs.putUChar("gprompt", 0);   // 出题配方回默认 GP0
+      gameReveal = false;
       // WiFi 凭据必须清:NVS 里是明文密码,"恢复默认"常发生在转手/送人前(隐私;也保证行为=出厂)
       for (int i = 0; i < WIFI_MAX; i++) { prefs.remove(("wssid" + String(i)).c_str()); prefs.remove(("wpass" + String(i)).c_str()); }
       prefs.putUChar("wifin", 0); apN = 0; apIdx = -1; ntpTrying = false;
@@ -1633,14 +1704,77 @@ void drawNightHint() {
 }
 
 // ---------- 游戏模式 ----------
-// 念某字母的"名"原子(出题/念错键名都用);用当前包的 <字母>/10-name.wav,音频在 loop 的 ST_GAME 分支 pumpAudio 播
-void gameSay(char L) {
+// 出题配方是否在当前资产下可用:需图的看 gImgAvail,词音的看 gCanWord(定义在此处避免 Arduino 原型插序问题)
+bool gPromptOk(uint8_t i) {
+  if (i >= GP_COUNT) return false;
+  const PromptRecipe& r = GPROMPTS[i];
+  if (r.showImg && !gImgAvail) return false;
+  if (r.aud == GA_WORD && !gCanWord) return false;
+  return true;
+}
+// 某包某字母的词图(w1m00)是否存在(A/B 任一画风即算有);gImgPack 探测用
+bool gamePackHasImg(const String& pk, char L) {
+  String b = packsBase + "/" + pk + "/" + String(L) + "/";
+  return SD.exists(b + "A/w1m00.jpg") || SD.exists(b + "B/w1m00.jpg");
+}
+// 解析单词图路径(供图包 gImgPack,优先当前画风,缺则另一画风);缺则返回 ""
+String gameImgPath(char L, uint8_t n) {
+  if (!gImgPack.length()) return "";
+  char other = (imgStyle == 'A') ? 'B' : 'A';
+  String b = packsBase + "/" + gImgPack + "/" + String(L) + "/";
+  String p = b + String(imgStyle) + "/w" + String(n) + "m00.jpg";
+  if (SD.exists(p)) return p;
+  p = b + String(other) + "/w" + String(n) + "m00.jpg";
+  if (SD.exists(p)) return p;
+  return "";
+}
+
+// 播一个 wav 原子(出题/念键名/念词共用):关旧流→开新流,缺文件退回叮;音频在 loop 的 ST_GAME 分支 pumpAudio 播
+void gamePlayAtom(const String& p) {
   M5Cardputer.Speaker.stop(0);
   if (audioFile) audioFile.close();
   dataRemaining = 0; segIsMp3 = false;
-  String p = packRoot + "/" + String(L) + "/10-name.wav";
   if (SD.exists(p) && openWavStream(p)) bufIdx = 0;
   else playDing();                                    // 包没有该原子(如歌曲包)→ 退回叮,逻辑不挂
+}
+// 念某字母的"名"原子(错后念键名/GA_NAME 出题/自动重念都用);<字母>/10-name.wav
+void gameSay(char L) { gamePlayAtom(packRoot + "/" + String(L) + "/10-name.wav"); }
+// 词号→词音路径:1→30-word1 2→40-word2 3→50-word3
+String gameWordPath(char L, uint8_t idx) {
+  static const char* WORDF[3] = {"/30-word1.wav", "/40-word2.wav", "/50-word3.wav"};
+  return packRoot + "/" + String(L) + WORDF[(idx < 1 || idx > 3) ? 0 : idx - 1];
+}
+// 按当前配方出题念音:GA_NAME 念字母名;GA_WORD 随机挑存在的词(缺则降 word1)。设 gameWordIdx 供埋点(0=念名)
+void gameSayPrompt(char L) {
+  if (GPROMPTS[gamePrompt_].aud == GA_WORD) {
+    uint8_t mask = GWORD_OK[L - 'A'];                   // 只从"以该字母开头"的词里选(X 排除 box)
+    uint8_t cand[3], nc = 0;
+    for (uint8_t b = 0; b < 3; b++) if (mask & (1 << b)) cand[nc++] = b + 1;
+    uint8_t pick = cand[random(nc)];
+    if (!SD.exists(gameWordPath(L, pick))) {            // 该词文件缺失(某些包只有部分词)→ 找候选里第一个存在的
+      pick = cand[0];
+      for (uint8_t i = 0; i < nc; i++) if (SD.exists(gameWordPath(L, cand[i]))) { pick = cand[i]; break; }
+    }
+    gameWordIdx = pick;
+    gamePlayAtom(gameWordPath(L, pick));
+  } else { gameWordIdx = 0; gameSay(L); }
+}
+// 重念当前题(不重新随机选词,复用 gameWordIdx),给"久未按对"脚手架
+void gameReSay(char L) {
+  if (GPROMPTS[gamePrompt_].aud == GA_WORD) gamePlayAtom(gameWordPath(L, gameWordIdx));
+  else gameSay(L);
+}
+// 能力探测(gameStart / 切包后跑):当前包有无单词音;图能力(优先当前包,否则跨包借第一个有图的包)
+void gameAssetProbe() {
+  gCanWord  = SD.exists(packRoot + "/A/30-word1.wav");
+  gImgPack  = "";
+  String cur = curPackDir();
+  if (gamePackHasImg(cur, 'A')) gImgPack = cur;        // 当前包自带词图(如 us-kid)→ 就用它
+  else {
+    if (packDirs.empty()) scanPacks();                 // 开机直入游戏时 packDirs 尚空,补扫一次
+    for (auto& d : packDirs) if (gamePackHasImg(d, 'A')) { gImgPack = d; break; }  // 跨包借图(实际=us-kid)
+  }
+  gImgAvail = gImgPack.length() > 0;
 }
 
 // 祝贺音:优先 SD 共享池 _game/congrats-N.wav(可换文件调音),没有就兜底上行琶音
@@ -1673,39 +1807,63 @@ void gameDraw(uint32_t now) {
     case GT_DRIVE: bg = 0x2945; accent = TFT_CYAN;  skin = T("Drive", "开车");   break;
     default:       bg = 0x0260; accent = TFT_GREEN; skin = T("Mole",  "打地鼠"); break;
   }
-  d.fillScreen(bg);
-  if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);
-  d.setTextDatum(top_left);  d.setTextColor(0x8410, bg); d.drawString(skin, 6, 4);
-  d.setTextDatum(top_right); d.drawString(String(T("streak ", "连对 ")) + gameStreak, 234, 4);
   bool reward = (gameSub == GS_REWARD);
-  d.setTextDatum(middle_center);
-  d.setFont(&fonts::FreeSansBold24pt7b); d.setTextSize(2);
-  d.setTextColor(reward ? TFT_YELLOW : accent, bg);
-  char t[2] = {gameTarget, 0}; d.drawString(t, 120, 64);
-  d.setTextSize(1);
+  bool showImg = GPROMPTS[gamePrompt_].showImg && gameImg.length() && !reward;  // 词图配方:非庆祝时铺全屏词图当题面
+  if (showImg) d.drawJpgFile(SD, gameImg.c_str(), 0, 0);
+  else d.fillScreen(bg);
+  if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);
+  d.setTextDatum(top_left);  d.setTextColor(0x8410, bg); d.drawString(skin, 6, 4);   // 文字带 bg 背景块 → 压在图上仍可读
+  d.setTextDatum(top_right);                             // 右上:对/错总数 + 连对(三者分开,连对=一次过才涨、错即断)
+  String tally = uiLang ? ("对" + String(gameCorrect) + " 错" + String(gameWrongTotal) + "  连对" + String(gameStreak))
+                        : ("OK" + String(gameCorrect) + " X" + String(gameWrongTotal) + "  streak" + String(gameStreak));
+  d.drawString(tally, 234, 4);
+  bool showL = reward || GPROMPTS[gamePrompt_].showLetter || gameReveal;  // 显大字母?隐字母配方靠念音/reveal
+  if (showL || !showImg) {                             // 图模式(无字母)不画大"?",图即题面;否则画字母/"?"
+    d.setTextDatum(middle_center);
+    d.setFont(&fonts::FreeSansBold24pt7b); d.setTextSize(2);
+    d.setTextColor(reward ? TFT_YELLOW : accent, bg);
+    char t[2] = {showL ? gameTarget : '?', 0};
+    d.drawString(t, 120, 64);
+    d.setTextSize(1);
+  }
+  d.setTextDatum(middle_center);                        // 底部状态行统一居中(上面字形块可能被跳过)
   if (reward) {
     d.setTextColor(TFT_YELLOW, bg); d.setFont(&fonts::FreeSansBold12pt7b);
     d.drawString("* * YAY * *", 120, 118);
-  } else if (gameWrong && now < gameHintUntil) {       // 按错:方向提示(目标在左/右)
+  } else if (gameWrong && now < gameHintUntil) {       // 按错:方向提示(目标在左/右);字母只在已亮出(showL)时才泄,否则纯给方向
     int tc = GAME_KEYCOL[gameTarget - 'A'], wc = GAME_KEYCOL[gameWrong - 'A'];
     const char* arrow = (tc < wc) ? "<<<" : (tc > wc) ? ">>>" : "^^^";
-    char hb[20]; snprintf(hb, sizeof hb, "%s  %c ?", arrow, gameTarget);
+    char hb[20];
+    if (showL) snprintf(hb, sizeof hb, "%s  %c ?", arrow, gameTarget);  // 已亮字母:方向+字母
+    else       snprintf(hb, sizeof hb, "%s  ?", arrow);                 // 未到揭示阈值:只给方向,不泄字母(否则一次错就等于报答案)
     d.setTextColor(TFT_ORANGE, bg); d.setFont(&fonts::FreeSansBold12pt7b);
     d.drawString(hb, 120, 118);
   } else {
     d.setTextColor(0x8410, bg);
-    if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString("按这个字母!", 120, 118); }
-    else { d.setFont(&fonts::FreeSansBold9pt7b); d.drawString("press this letter!", 120, 120); }
+    const char *cueEn, *cueZh;
+    if (showL)                                     { cueEn = "press this letter!"; cueZh = "按这个字母!"; }
+    else if (GPROMPTS[gamePrompt_].aud == GA_WORD) { cueEn = "which letter?";      cueZh = "首字母是?";   }
+    else                                           { cueEn = "listen!";            cueZh = "听一听!";     }
+    if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString(cueZh, 120, 118); }
+    else { d.setFont(&fonts::FreeSansBold9pt7b); d.drawString(cueEn, 120, 120); }
   }
   drawLowBattBanner((lgfx::LovyanGFX*)&d);             // 低电时游戏也要能看到"请充电"(否则缓冲一到=毫无预兆黑屏)
 }
 
-// 出一道题:念目标字母名 + 画屏 + 排重念计时
+// 出一道题:按配方念音 + 解析词图(音图同源) + 画屏 + 排重念计时
 void gamePrompt(uint32_t now) {
   gameSub = GS_WAIT; gameWrong = 0; gameHintUntil = 0; gamePendingSay = 0;
-  gameReprompts = 0;
+  gameReprompts = 0; gameReveal = false; gameWrongCount = 0;  // 新题复位脚手架(隐字母配方重新藏起答案,错误计数归零)
   gameRepromptAt = now + GAME_REPROMPT_MS;
-  gameSay(gameTarget);
+  gameSayPrompt(gameTarget);                           // 设 gameWordIdx(词模式=念的词号,名模式=0)
+  gameImg = "";
+  if (GPROMPTS[gamePrompt_].showImg) {                 // 只从"以该字母开头"的词里取图(X 不会取到 box)
+    uint8_t mask = GWORD_OK[gameTarget - 'A'], cand[3], nc = 0;
+    for (uint8_t b = 0; b < 3; b++) if (mask & (1 << b)) cand[nc++] = b + 1;
+    uint8_t want = gameWordIdx ? gameWordIdx : cand[random(nc)];  // 词模式=念的词(同源);名模式随机挑有效词
+    gameImg = gameImgPath(gameTarget, want);
+    for (uint8_t i = 0; i < nc && !gameImg.length(); i++) gameImg = gameImgPath(gameTarget, cand[i]);  // 缺则试其它有效词图
+  }
   gameDraw(now);
 }
 
@@ -1716,18 +1874,22 @@ void gameNext(uint32_t now) {
   gamePrompt(now);
 }
 
-// 答对:连对+1、庆祝音+YAY,1.3s 后下一题
+// 答对:对数+1;仅"本题零错"才续连对(错过的题连对已在按错时清零);庆祝音+YAY,1.3s 后下一题
 void gameReward(uint32_t now) {
-  gameSub = GS_REWARD; gameStreak++;
+  gameSub = GS_REWARD;
+  gameCorrect++;
+  if (gameWrongCount == 0) gameStreak++;               // 一次过 → 连对续;本题错过则连对已=0,不加
   gameTimer = now + 1600;                              // 容下 ~1.45s 祝贺音放完再出下一题
   gameDraw(now);
   gameCongrats();
 }
 
-// 进入游戏:随机首题
+// 进入游戏:探测能力、校验配方、随机首题
 void gameStart() {
   state = ST_GAME; setBright(BRIGHT_ON);
-  gameStreak = 0; gameSub = GS_WAIT;
+  gameAssetProbe();                                    // 探测当前包能力(词音/图)决定配方可用性
+  if (!gPromptOk(gamePrompt_)) gamePrompt_ = 0;         // NVS 里的配方在当前卡/包不可用(换卡/换包)→ 静默回退 GP0
+  gameStreak = 0; gameCorrect = 0; gameWrongTotal = 0; gameSub = GS_WAIT;
   gameTarget = 'A' + random(26);
   gamePrompt(millis());
 }
@@ -1744,15 +1906,18 @@ void gameKey(Keyboard_Class::KeysState& st) {
   for (auto c : st.word) {
     if (!isalpha((unsigned char)c)) continue;
     char up = toupper(c);
+    String gctx = "\",\"m\":" + String(gamePrompt_) + ",\"th\":" + String(gameTheme) + ",\"w\":" + String(gameWordIdx);  // 配方/皮/词号埋点
     if (up == gameTarget) {
-      logWrite("\"ev\":\"game\",\"r\":\"ok\",\"t\":\"" + String(gameTarget) + "\",\"streak\":" + String(gameStreak));
+      logWrite("\"ev\":\"game\",\"r\":\"ok\",\"t\":\"" + String(gameTarget) + gctx + ",\"streak\":" + String(gameStreak));
       gameReward(now);
     } else {
       gameWrong = up; gameHintUntil = now + 3000;
-      gameRepromptAt = now + 3500;                     // 错后:软提示+念错键名都放完,再重念目标
-      logWrite("\"ev\":\"game\",\"r\":\"miss\",\"t\":\"" + String(gameTarget) + "\",\"k\":\"" + String(up) + "\"");
-      gameWrongCue();                                  // 先软"哎呀"(不惩罚)
-      gamePendingSay = up;                             // 放完后再念按到的键(顺带认字)
+      gameRepromptAt = now + 2500;                     // 错后:软提示放完,再重念目标(原来还要等念错键名,现已去掉)
+      gameWrongTotal++; gameStreak = 0;                // 按错:错数+1、连对立刻断(即时反馈)
+      if (++gameWrongCount >= GAME_REVEAL_MISSES) gameReveal = true;  // 错够次数才亮字母(隐字母档才有意义;显字母档本就可见)
+      logWrite("\"ev\":\"game\",\"r\":\"miss\",\"t\":\"" + String(gameTarget) + gctx + ",\"k\":\"" + String(up) + "\",\"miss_n\":" + String(gameWrongCount));
+      gameWrongCue();                                  // 只留软"哎呀"(不惩罚);暂不朗读"你按了X"(顺带认字待后续再定,见下)
+      // gamePendingSay = up;                           // [暂关] 念按到的键=顺带认字,但会打断/泄答案,先隐藏;要恢复取消本行注释即可(gameTick 的播放逻辑仍在)
       gameDraw(now);
     }
     return;
@@ -1775,7 +1940,9 @@ void gameTick(uint32_t now) {
   }
   if (gameWrong && now >= gameHintUntil) { gameWrong = 0; gameDraw(now); }
   if (!gamePendingSay && now >= gameRepromptAt) {     // 自动重念:限 GAME_REPROMPT_MAX 次,没人理就安静(交给熄屏/深睡)
-    if (gameReprompts < GAME_REPROMPT_MAX) { gameReprompts++; gameSay(gameTarget); }
+    if (gameReprompts < GAME_REPROMPT_MAX) {
+      gameReprompts++; gameReSay(gameTarget);          // 只重念音频重新吸引注意;被动等待绝不亮字母(答案只靠"按错够次数"换,见 gameKey)
+    }
     gameRepromptAt = now + GAME_REPROMPT_MS;
   }
 }
@@ -2029,8 +2196,36 @@ void setup() {
   coverSprite.setColorDepth(16);
   haveCover = coverSprite.createSprite(78, 78);
 
+  pinMode(LORA_NSS_PIN, OUTPUT); digitalWrite(LORA_NSS_PIN, HIGH);   // 先赶走 SPI 总线上的 LoRa(见 LORA_NSS_PIN 处注释),再动总线
   SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
-  if (!SD.begin(SD_SPI_CS_PIN, SPI, 25000000)) fatal("SD card?");
+  // SD 挂载:冷启动时卡供电/内部初始化未必就绪,触点也可能瞬时接触不良。
+  // 原来只试一次 25MHz、失败就 fatal 死循环 → 把偶发故障放大成"开机报没卡,必须断电重来"(v0.1 起的老问题)。
+  // 改为多轮重试 + 逐级降速:25M 对这块板偏激进,marginal 卡/触点降速往往就能过。
+  // 成功立即跳出,正常开机零额外延时;只有失败路径才花时间(最坏 ~1s)。降速不影响功能:
+  // 音频 24kHz/16bit 单声道只需 ~48KB/s,4MHz SPI 也绰绰有余。
+  static const uint32_t SD_FREQ[] = {25000000, 16000000, 10000000, 4000000};
+  uint8_t sdTries = 0;
+  Serial.printf("\n[SD] ==== boot #%lu 开始挂载 ====\n", (unsigned long)bootCount);
+  for (uint8_t round = 0; round < 3 && !sdMountHz; round++) {
+    for (uint8_t i = 0; i < sizeof(SD_FREQ) / sizeof(SD_FREQ[0]); i++) {
+      sdTries++;
+      bool ok = SD.begin(SD_SPI_CS_PIN, SPI, SD_FREQ[i]);
+      Serial.printf("[SD] 第%u次 %luMHz -> %s\n", sdTries,
+                    (unsigned long)(SD_FREQ[i] / 1000000), ok ? "成功" : "失败");
+      if (ok) { sdMountHz = SD_FREQ[i]; break; }
+      SD.end();                                        // 失败后必须 end,否则驱动残留状态会让后续重试也失败
+      delay(80);                                       // 给卡供电/内部初始化留时间
+    }
+  }
+  if (sdMountHz) {                                     // 成功:打印卡信息,便于比对"好的一次"和"坏的一次"
+    Serial.printf("[SD] 挂载成功 @%luMHz  第%u次尝试  类型=%d  容量=%lluMB\n",
+                  (unsigned long)(sdMountHz / 1000000), sdTries,
+                  (int)SD.cardType(), (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)));
+  } else {
+    Serial.printf("[SD] %u 次全失败,转低层探测卡是否在电气上应答:\n", sdTries);
+    sdRawProbe();                                      // 决定性诊断:卡应答 vs 完全无应答
+    fatal("No SD card - reseat & reboot");
+  }
 
   if (!SD.exists("/audio")) {                          // 首启脚手架:空卡也给现成结构,免看文档
     SD.mkdir("/audio");
@@ -2084,6 +2279,7 @@ void setup() {
   animFx = prefs.getBool("animfx", true);
   playMode = prefs.getUChar("playmode", PM_FULL); if (playMode > PM_GAME) playMode = PM_FULL;
   gameTheme = prefs.getUChar("gtheme", GT_MOLE); if (gameTheme >= GT_COUNT) gameTheme = GT_MOLE;
+  gamePrompt_ = prefs.getUChar("gprompt", 0); if (gamePrompt_ >= GP_COUNT) gamePrompt_ = 0;  // 出题配方(gameStart 再按当前包能力校验/回退)
   // 画风(imgStyle)不再从 NVS 读:由 loadPackFps() 按内容包 pack.txt 的 style= 决定(默认扁平)
   vizMode = prefs.getUChar("viz", 1); if (vizMode > 3) vizMode = 1;   // 数字可视化:默认声波条(不与标题/数字键重影)
   if (playMode == PM_GAME && !nightMode) gameStart();  // 上次停在游戏模式 → 开机直接进游戏

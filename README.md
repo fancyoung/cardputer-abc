@@ -90,6 +90,20 @@ arduino-cli upload -p <PORT> \
 
 The board has no PSRAM, so leave PSRAM disabled. No toolchain? Flash via **M5Burner** instead.
 
+## Checks
+
+Zero-dependency contract checks (no pytest, no ffprobe). Run before flashing:
+
+```bash
+python3 tests/run_all.py                          # fast checks, <0.2s
+python3 tests/run_all.py --compile                # + compile smoke (~13s)
+python3 tests/run_all.py --sd /Volumes/XXX/packs  # + validate a real SD card
+```
+
+They guard the implicit couplings that neither the compiler nor the device reports at the
+time you break them — firmware tables vs. the word list, settings-row indices, the Arduino
+auto-prototype ordering trap, and SD pack structure/audio format. See `tests/README.md`.
+
 ## Getting content onto the SD card
 
 The card is plain **FAT32**. Two ways to copy files onto it:
@@ -119,6 +133,7 @@ On first boot the firmware auto-creates an `/audio` scaffold if it's missing. Th
 ```
 firmware/cardputer_abc/    Single-file Arduino firmware (.ino) + bundled libhelix-mp3 + Hershey font
 docs/                      Design + decision log, player-mode spec, display/eye-care notes
+tests/                     Zero-dep contract checks (firmware invariants + SD pack structure)
 ```
 
 Key docs: `docs/design.md` (decision log), `docs/digit-audio-player.md` (player mode), `docs/display-flicker-and-eye-care.md` (filming the screen / eye-care).
