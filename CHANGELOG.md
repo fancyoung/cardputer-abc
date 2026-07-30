@@ -2,6 +2,20 @@
 
 All notable changes to the Cardputer-ABC firmware.
 
+## v1.3.1 — 2026-07-19
+
+A recovery fix: a card with no content used to leave the device with no way out.
+
+### Fixed
+- **Deadlock on a card with no content packs.** `no pack in /packs` dropped into a permanent error loop, so you could not reach the settings menu — which is the only way to enter USB drive mode, which is the only way to copy content onto the card without a card reader. The recovery path was locked behind the very error it recovers from. The error screen now offers **Press Enter → USB drive mode** whenever the SD card mounted successfully (a card that is merely *empty* is perfectly usable as a USB drive). Anyone starting with a blank card hits this.
+- **Fatal errors were invisible in night mode** — the screen starts blacked out, so the error text and its new Enter prompt could not be seen. Fatal errors now force the backlight on.
+
+### Changed
+- **SD diagnostics are now trustworthy and reachable.** `SD.end()` detaches the SPI peripheral from the pins, so the post-failure `CMD0` probe was transmitting into the void and reading a constant `0x00` — a fabricated signal. The bus is now re-initialised before probing. `CMD0` results are spelled out (`0x01` card healthy → check formatting, must be FAT32; `0x00` card not driving the data line → dead card or not seated; `0xFF` no response at all → contacts/power/slot), and a MISO line test reports whether anything is holding the bus low. Because a USB-CDC port takes about a second to enumerate on the host — by which time the boot log is long gone — the diagnostics now repeat once per second on the error screen, so they can be read at any time.
+
+### Notes
+- **Content-pack format is unchanged** — the SD pack below is byte-identical in structure to v1.3.0.
+
 ## v1.3.0 — 2026-07-19
 
 Game mode grows from one fixed prompt into five, and a long-standing intermittent

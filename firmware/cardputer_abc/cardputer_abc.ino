@@ -1,5 +1,5 @@
 /*
- * Cardputer-Adv ABC 早教游戏 v1.3.0
+ * Cardputer-Adv ABC 早教游戏 v1.3.1
  *
  * 按字母键播放该字母音频;画面分两段 + 音频驱动:
  *   前 INTRO_MS(念字母名/发音): 大字母 平滑换色 + 弹跳 + 跟响度脉动
@@ -397,12 +397,39 @@ uint16_t hsv565(float h) {  // h:0..360
   return M5Cardputer.Display.color565(r * 255, g * 255, b * 255);
 }
 
+bool sdRawProbe();                                   // 前置声明(定义在下方);仅声明,不触发 Arduino 原型插序问题
+// 致命错误屏。**只要 SD 已挂载,就必须提供进 U 盘模式的出路**——否则会死锁:
+// 卡上没内容 → 报错死循环 → 进不了设置菜单 → 设不了 usbmsc 标志 → 拷不了文件 → 永远没内容。
+// (恢复手段不能被它要恢复的那个错误挡住。2026-07-19 实际踩到:新卡没拷内容,只能拔卡。)
+// 实现:不直接调 enterUsbMsc()——它会返回,导致 setup() 带着无效 packRoot 继续初始化。
+// 改为设 NVS 标志后重启,走 setup() 里已验证的 MSC 分支(它在 resolvePack() 之前执行)。
 void fatal(const char* msg) {
   auto& d = M5Cardputer.Display;
+  setBright(BRIGHT_ON);                              // 夜间模式开机屏是黑的 → 致命错误必须强制点亮,否则用户只看到黑屏
   d.fillScreen(TFT_BLACK); d.setFont(&fonts::FreeSansBold9pt7b); d.setTextSize(1);
   d.setTextDatum(middle_center); d.setTextColor(TFT_RED, TFT_BLACK);
-  d.drawString(msg, d.width() / 2, d.height() / 2);
-  while (true) delay(100);
+  bool canMsc = (sdMountHz != 0);                    // SD 挂上了才谈得上把它当 U 盘暴露给电脑
+  d.drawString(msg, d.width() / 2, canMsc ? 50 : d.height() / 2);
+  if (canMsc) {
+    d.setTextColor(TFT_YELLOW, TFT_BLACK);
+    if (uiLang) { d.setFont(&fonts::efontCN_16); d.drawString("按 Enter 进 U 盘模式拷文件", d.width() / 2, 86); }
+    else { d.drawString("Press Enter: USB drive mode", d.width() / 2, 86); }
+    while (true) {                                   // 等 Enter(其余键忽略);设标志重启进 U 盘模式
+      M5Cardputer.update();
+      if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()
+          && M5Cardputer.Keyboard.keysState().enter) {
+        prefs.putBool("usbmsc", true); delay(120); ESP.restart();
+      }
+      delay(30);
+    }
+  }
+  // SD 没挂上 → 停在这里。**持续往串口重播诊断**:USB-CDC 端口在主机侧要约 1s 才枚举完,
+  // 开机那批日志必然抓不到;这里每秒重播,主机随时接上都能读到,便于远程定位是"卡无应答"还是"卡在但初始化不过"。
+  while (true) {
+    Serial.printf("[FATAL] %s (sdMountHz=%lu)\n", msg, (unsigned long)sdMountHz);
+    if (sdMountHz == 0) sdRawProbe();
+    delay(1000);
+  }
 }
 
 // 诊断:用最原始的 SPI 时序问卡一句 CMD0(GO_IDLE_STATE),判断卡在电气上是否应答。
@@ -410,6 +437,21 @@ void fatal(const char* msg) {
 //   resp=0x01 → 卡在、且总线通 → 问题在初始化/文件系统层(格式?驱动状态?)
 //   resp=0xFF → 卡完全没应答   → 接触不良/卡槽/供电/卡本身
 bool sdRawProbe() {
+  // ① 先量 MISO 线的电气状态(不经 SPI 外设)。⚠️ 这条只能判"线路有没有被摁死",
+  //    **不能**判卡在不在——SD 卡未被选中(CS 高)时 DO 本来就是高阻,浮空是正常现象。
+  //    真正判卡在不在的是下面 ② 的 CMD0(CS 拉低后卡必须驱动数据线)。
+  pinMode(SD_SPI_MISO_PIN, INPUT_PULLUP);   delay(2);
+  int hiZ = digitalRead(SD_SPI_MISO_PIN);
+  pinMode(SD_SPI_MISO_PIN, INPUT_PULLDOWN); delay(2);
+  int loZ = digitalRead(SD_SPI_MISO_PIN);
+  pinMode(SD_SPI_MISO_PIN, INPUT);
+  Serial.printf("[SD] MISO 线路: 上拉=%d 下拉=%d → %s\n", hiZ, loZ,
+                (hiZ == 1) ? "线路正常(可被拉高;无短路、无别的从设备抢总线)"
+                           : "被摁在低电平(短路/总线被抢/卡异常)——这才是硬件故障");
+  // ② SD.end() 会把 SPI 外设从引脚摘掉,之后 SPI.transfer 等于对空气说话(读回恒 0x00 的假信号)。
+  //    所以发 CMD0 前必须重新把总线接回来,否则这条诊断不可信。
+  SPI.end();
+  SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
   SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));   // 初始化必须低速
   pinMode(SD_SPI_CS_PIN, OUTPUT);
   digitalWrite(SD_SPI_CS_PIN, HIGH);
@@ -422,8 +464,12 @@ bool sdRawProbe() {
   digitalWrite(SD_SPI_CS_PIN, HIGH);
   SPI.transfer(0xFF);
   SPI.endTransaction();
-  Serial.printf("[SD] raw CMD0 resp=0x%02X  (0x01=卡在且应答 / 0xFF=完全无应答)\n", r);
-  return r != 0xFF;
+  // 判读:0x01=卡正常应答(进 idle) / 0x00=CS 拉低后卡没驱动数据线(卡坏/没插到位/无卡) / 0xFF=完全无应答
+  Serial.printf("[SD] raw CMD0 resp=0x%02X → %s\n", r,
+                (r == 0x01) ? "卡应答正常(问题在初始化或文件系统层,查格式:必须 FAT32)"
+                : (r == 0x00) ? "卡未驱动数据线(卡损坏/没插到位/卡不在)"
+                              : "完全无应答(接触/供电/卡槽)");
+  return r == 0x01;
 }
 
 uint8_t* loadWholeFile(const String& path, size_t* outSize) {
