@@ -2,6 +2,11 @@
 
 All notable changes to the Cardputer-ABC firmware.
 
+## Unreleased
+
+### Fixed
+- **High-resolution word images were cropped to their top-left corner.** Full-screen images (word image, flip frames, pinned effect frame, game-mode prompt image) were drawn at native size at (0,0), so anything larger than 240×135 was clipped; the finale grid hard-coded a 0.48 scale that only fit 240×135 sources. All of them now go through `drawJpgFit()` — contain-fit into the target box, centered. Sources ≥2× the screen are downsampled in the DCT domain by TJpgDec, but decoding still scales with file size, so 240×135 assets remain the fastest for flip animation.
+
 ## v1.3.1 — 2026-07-19
 
 A recovery fix: a card with no content used to leave the device with no way out.

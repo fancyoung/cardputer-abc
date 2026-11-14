@@ -751,9 +751,14 @@ void drawPlayerPaused() {
   if (haveCanvas) canvas.pushSprite(0, 0);
 }
 
+// 按框等比缩放(contain)+居中:素材分辨率高于屏幕时不再被裁成左上角;≥2 倍时 TJpgDec 在 DCT 域降采样,不白解全图
+bool drawJpgFit(const String& p, int x, int y, int w, int h) {
+  return M5Cardputer.Display.drawJpgFile(SD, p.c_str(), x, y, w, h, 0, 0, 0.0f, 0.0f, middle_center);
+}
+
 void drawImage(int n) {
   String p = styleDir() + "/w" + String(n) + "m00.jpg";   // 静态/兜底=该词 motion 第 0 帧(休止姿)
-  M5Cardputer.Display.drawJpgFile(SD, p.c_str(), 0, 0);
+  drawJpgFit(p, 0, 0, 240, 135);
 }
 
 // 翻页帧路径: <字母>/<style>/w<词号><m=motion|e=effect><两位帧号>.jpg
@@ -788,7 +793,7 @@ void drawFlipTick(uint32_t now) {
   }
   if (now - flipLast < frameMs) return;
   flipLast = now;
-  M5Cardputer.Display.drawJpgFile(SD, framePath(flipWord, flipVar, flipFrame).c_str(), 0, 0);
+  drawJpgFit(framePath(flipWord, flipVar, flipFrame), 0, 0, 240, 135);
   flipFrame = (flipFrame + 1) % flipCount;
 }
 
@@ -824,8 +829,8 @@ void drawFinaleItem(int idx) {
     char b[4] = {curLetter, ' ', (char)tolower(curLetter), 0};
     d.drawString(b, CX[0] + CW / 2, CY[0] + CH / 2);
   } else {
-    String p = styleDir() + "/w" + String(idx) + "m00.jpg";   // 合影格=该词 motion 第 0 帧缩到 0.48
-    d.drawJpgFile(SD, p.c_str(), CX[idx], CY[idx], 0, 0, 0, 0, 0.48f, 0.48f);
+    String p = styleDir() + "/w" + String(idx) + "m00.jpg";   // 合影格=该词 motion 第 0 帧缩进格子
+    drawJpgFit(p, CX[idx], CY[idx], CW, CH);
   }
 }
 
@@ -994,7 +999,7 @@ void updateDisplay() {
         if (want <= 0) { flipWord = 0; }
         else if (pinned) {                            // 直接画钉定的 effect 帧并保持(不轮播,不被静态图覆盖)
           flipWord = want; flipVar = 1; flipCount = 0; flipFrame = 0;
-          M5Cardputer.Display.drawJpgFile(SD, framePath(want, 1, curFrm).c_str(), 0, 0);
+          drawJpgFit(framePath(want, 1, curFrm), 0, 0, 240, 135);
         } else { setFlip(want, wantVar); }
       }
       if (curImg > 0 && curFrm < 0) drawFlipTick(now);  // 非钉帧才轮播(motion);钉帧已画好保持
@@ -1855,7 +1860,7 @@ void gameDraw(uint32_t now) {
   }
   bool reward = (gameSub == GS_REWARD);
   bool showImg = GPROMPTS[gamePrompt_].showImg && gameImg.length() && !reward;  // 词图配方:非庆祝时铺全屏词图当题面
-  if (showImg) d.drawJpgFile(SD, gameImg.c_str(), 0, 0);
+  if (showImg) drawJpgFit(gameImg, 0, 0, 240, 135);
   else d.fillScreen(bg);
   if (uiLang) d.setFont(&fonts::efontCN_16); else d.setFont(&fonts::FreeSansBold9pt7b);
   d.setTextDatum(top_left);  d.setTextColor(0x8410, bg); d.drawString(skin, 6, 4);   // 文字带 bg 背景块 → 压在图上仍可读
