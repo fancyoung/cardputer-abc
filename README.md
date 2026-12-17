@@ -138,7 +138,7 @@ tests/                     Zero-dep contract checks (firmware invariants + SD pa
 
 Key docs: `docs/design.md` (decision log), `docs/digit-audio-player.md` (player mode), `docs/display-flicker-and-eye-care.md` (filming the screen / eye-care).
 
-> ABC content packs (songs + animation frames + art) are distributed separately as a downloadable resource on the [Releases](../../releases) page — they're **not** part of this firmware repo, which is kept firmware-only. The content-generation pipeline lives outside this repo.
+> Download the standard ABC content packs from [Releases](../../releases). The optional [3D Block ABC tools](docs/block-abc.md) rebuild a set of bilingual word cards from a local us-kid pack. Audio and generated media stay outside Git.
 
 ## License
 

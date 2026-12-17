@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>方块儿歌 · Block ABC</title>
+<style>
+* {box-sizing:border-box}
+:root {color-scheme:light;--ink:#172c49;--cream:#fffbee;--sun:#ffdc50}
+body {margin:0;background:var(--cream);color:var(--ink);font:16px/1.4 system-ui,"PingFang SC",sans-serif}
+main {width:min(1024px,94vw,calc((100svh - 312px)*1.78));min-width:min(600px,94vw);margin:0 auto;padding:20px 0}
+header,.controls,.words,nav {display:flex;align-items:center;gap:12px}
+header {justify-content:space-between;margin-bottom:14px}
+h1 {display:flex;align-items:center;gap:12px;font-size:24px;margin:0}
+button,select {cursor:pointer;font:inherit;color:var(--ink);background:#fff;border:2px solid var(--ink);border-radius:10px;font-weight:730;padding:7px 12px}
+select {font-size:14px}
+button:hover {background:#ffedaa}
+button:focus-visible,input:focus-visible,select:focus-visible {outline:4px solid #1381c3;outline-offset:2px}
+button[aria-pressed=true],#play {background:var(--sun)}
+button:active {transform:translateY(2px)}
+figure {margin:0;display:grid;place-items:center;aspect-ratio:16/9}
+#picture {display:block;max-width:100%;height:100%;border-radius:16px;position:absolute;object-fit:contain;inset:0;margin:auto}
+#stage {position:relative;width:100%;height:100%;overflow:hidden}
+#stage:fullscreen {background:#10223b}
+#stage:fullscreen #picture {border-radius:0}
+.controls {margin:12px 0}
+.time {font-size:14px;font-variant-numeric:tabular-nums}
+#seek {flex:1;width:30%;accent-color:var(--ink);cursor:pointer}
+#play {min-width:84px}
+.words {gap:6px;margin-bottom:17px}
+.words button {flex:1;font-size:15px;background:transparent;border-color:transparent;padding:6px}
+.words button:hover {background:#f2ecd6}
+.words button[aria-pressed=true] {background:var(--ink);color:var(--cream)}
+nav {display:grid;grid-template-columns:repeat(13,1fr);gap:8px}
+nav button {font-size:19px;box-shadow:0 3px var(--ink);padding:4px 0}
+nav button:active {box-shadow:0 1px var(--ink)}
+@media(max-width:660px){
+  h1 {font-size:20px;gap:6px}
+  select {font-size:12px;padding:8px}
+  nav {grid-template-columns:repeat(7,1fr)}
+  .words {flex-wrap:wrap}
+  .words button {font-size:13px;padding:4px;line-height:1.5}
+  .controls {gap:6px}
+  .time {font-size:12px}
+  #play {min-width:60px}
+  .controls button {padding:6px 8px}
+}
+</style>
+<main>
+  <header>
+    <h1><svg viewBox="0 0 40 42" width="36" height="38" aria-hidden="true">
+      <path fill="#aaff6a" d="M2 10 20 1l18 9-18 9Z"/>
+      <path fill="#a96639" d="M2 10l18 9v21L2 31Z"/>
+      <path fill="#784326" d="M20 19l18-9v21l-18 9Z"/>
+      <path fill="#68be3c" d="M2 10l18 9v7l-7-3v4l-5-3v-4l-6-3Z"/>
+      <path fill="#36834a" d="M20 19l18-9v9l-4 2v-3l-5 3v5l-4 2v-4l-5 2Z"/>
+      </svg>方块儿歌</h1>
+    <select id="device" aria-label="预览屏幕">
+      <option value="tab5">Tab5　1280 × 720</option>
+      <option value="adv">ADV　240 × 135</option>
+      <option value="zero">Zero　320 × 170</option>
+      <option value="faces">Faces　320 × 240</option>
+    </select>
+  </header>
+  <figure><div id="stage"><img id="picture" alt=""></div></figure>
+  <div class="controls">
+    <button id="play">播放</button>
+    <input aria-label="进度" type="range" id="seek" min="0" max="1" step=".01" value="0">
+    <span class="time" id="clock">0:00</span>
+    <button id="wide">全屏</button>
+  </div>
+  <div class="words" id="words" aria-label="跳到动作段"></div>
+  <nav id="keys" aria-label="点播字母"></nav>
+  <audio id="song" preload="auto"></audio>
+</main>
+<!--SONGS-->
+<script>
+const get = id => document.getElementById(id)
+const song = get('song'), screenImage = get('picture'), play = get('play'), slider = get('seek')
+const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+let selected, track, shown, tick, pictures
+function time(t) {
+  return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')
+}
+function refresh() {
+  const t = song.currentTime
+  const cue = track.cues.findLast(row => row[0] <= t*1000) || track.cues[0]
+  const id = cue[1]+'-'+cue[2]
+  if (shown !== id) {
+    shown = id
+    screenImage.src = pictures[id].src
+    screenImage.alt = selected+' '+track.words[cue[1]-1]
+    Array.from(get('words').children).forEach((el,i) => el.setAttribute('aria-pressed',i+1===cue[1]))
+  }
+  slider.value = t
+  get('clock').textContent = time(t)+' / '+time(song.duration || 0)
+}
+function draw() {
+  cancelAnimationFrame(tick)
+  refresh()
+  if (!song.paused) tick = requestAnimationFrame(draw)
+}
+function fit() {
+  shown = null
+  pictures = {}
+  for (const [key,src] of Object.entries(track[get('device').value])) {
+    pictures[key] = new Image()
+    pictures[key].src = src
+  }
+  refresh()
+}
+function start() {
+  song.play().catch(err => { if (err.name!=='AbortError') play.textContent='点击播放' })
+}
+function select(letter, autoplay=true) {
+  song.pause()
+  selected = letter
+  track = JSON.parse(get('song-'+letter).textContent)
+  song.src = track.audio
+  const words = get('words')
+  words.replaceChildren()
+  track.words.forEach((text,i) => {
+    const b = document.createElement('button')
+    b.textContent = text
+    const at = track.cues.find(row => row[1]===i+1 && row[2]===1)[0]
+    b.title = '从动作前一秒开始播放'
+    b.onclick = () => { song.currentTime = Math.max(0, at/1000 - 1); start() }
+    words.appendChild(b)
+  })
+  for (const key of get('keys').children) key.setAttribute('aria-pressed',key.textContent === selected)
+  fit()
+  if (autoplay) start()
+}
+for (const letter of letters) {
+  const key = document.createElement('button')
+  key.textContent = letter
+  key.onclick = () => select(letter)
+  get('keys').appendChild(key)
+}
+play.onclick = () => song.paused ? start() : song.pause()
+song.onloadedmetadata = () => {slider.max=song.duration; refresh()}
+song.onplay = () => {play.textContent='暂停'; draw()}
+song.onpause = () => {play.textContent='播放'; draw()}
+song.onended = () => {play.textContent='重播'; refresh()}
+slider.oninput = () => {song.currentTime=Number(slider.value); refresh()}
+get('device').onchange = fit
+get('wide').onclick = () => get('stage').requestFullscreen()
+get('wide').hidden = !document.fullscreenEnabled
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return
+  const l = e.key.toUpperCase()
+  if (/^[A-Z]$/.test(l)) {e.preventDefault(); select(l)}
+  if (e.code==='Space') {e.preventDefault(); play.click()}
+})
+select('A',false)
+</script>
+</html>

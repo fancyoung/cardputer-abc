@@ -11,3 +11,7 @@ __pycache__/
 .DS_Store
 suno/out/
 audio/
+
+# Local 3D song card renders and SD pack archives
+/.block-render
+/block-abc-*

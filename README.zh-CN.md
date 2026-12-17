@@ -123,7 +123,7 @@ docs/                      设计 + 决策记录、播放器规格、屏幕频�
 
 关键文档:`docs/design.md`(决策记录)、`docs/digit-audio-player.md`(播放器模式)、`docs/display-flicker-and-eye-care.md`(拍屏频闪 / 护眼)。
 
-> ABC 内容包(歌 + 动画帧 + 配图)作为可下载资源放在 [Releases](../../releases) 页,**不进**这个固件仓——本仓只放固件;内容生成管线放在仓库之外。
+> 常规 ABC 内容包(歌 + 动画帧 + 配图)在 [Releases](../../releases) 下载。仓库另含 [3D 方块儿歌渲染与打包工具](docs/block-abc.md)，重建需自备 us-kid 包。歌曲与生成物不进 Git。
 
 ## 许可
 

@@ -1,9 +1,10 @@
-# 3D 方块字母歌
+# 方块儿歌 · 2026-12-18
 
-- 目标：做出居中、带字母与双语词名的 3D 方块动画，按原唱切换，结尾保留主体。
-- 当前：按旧内容仓的 us-kid 26 首原唱、78 个词和 cues.txt 制作。未找到独立的 Minecraft 音轨。
-- 素材：只读 ../ai-script/projects/cardputer-abc/build/sd-ready/packs/us-kid。
-- 渲染：原创几何、纹理和环境。高清版供 Tab5 横屏，分别缩放到 ADV、Zero、Faces。
-- 设备：复用同族固件的 intro_ms=0 / finale=hold_last，保留旧包默认行为。
-- 下一步：验证小屏可读性、动作帧和包结构，编译 ADV 固件，导出带声预览。
-- 限制：当前仓只有 ADV 固件，其他三台做画面与内容包适配，尚无真机验收。
+- 目标：给 A–Z 配一套居中、双语、按歌词动作并保留末帧的方块风 3D 画面。
+- 当前：已完成 26 首、78 个词。采用本地 us-kid 原唱，未找到另录的 Minecraft 专用歌。
+- 预览：根目录 block-abc-player.html、block-abc-sample.mp4、block-abc-all.jpg。
+- 输出：block-abc-mp4.zip 和四种原生分辨率的 block-abc-设备名.zip，仅本地生成。
+- 验证：四包通过音频、词时刻、尺寸和帧引用检查，26 个视频均解码并核对末帧。
+- 验证：离线页已检查全部字母、四种画幅、跳词、暂停、留屏。ADV 固件已编译。
+- 限制：未刷机或真机验证。Faces 现有完整模式保留 8 秒，Zero 和 Tab5 仅导出资源。
+- 下一步：如有真机反馈，核对小屏节拍和字体。重建和播放约定见 docs/block-abc.md。

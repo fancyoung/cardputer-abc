@@ -5,6 +5,7 @@ All notable changes to the Cardputer-ABC firmware.
 ## Unreleased
 
 ### Added
+- [Block ABC](docs/block-abc.md) renders 78 original voxel models, bilingual captions, and lyric actions from the 26 us-kid songs. The tools export ADV, Zero, Tab5 and Faces image sets, an offline player, and 720p videos.
 - Packs with both `intro_ms=0` and `finale=hold_last` can show a word from the first beat and keep the final picture until the next selection or screen timeout. The ADV player restores the picture after a pause or volume overlay. Existing packs keep the handwriting intro and group finale.
 
 ### Fixed
