@@ -245,6 +245,9 @@ uint32_t lastImgChange = 0;
 int      flipWord = 0, flipVar = 0, flipFrame = 0, flipCount = 0;
 uint32_t flipLast = 0;
 uint32_t frameMs  = FRAME_MS_DEFAULT;  // 当前包的翻页速度(loadPackFps 从 pack.txt 读)
+bool     songCardPack = false;          // intro_ms=0 + finale=hold_last:从第一拍显示歌词卡,播完保留
+char     songStyle = 0;                 // 单画风包可能只有 A 或 B,不改用户存的画风
+uint32_t pausedSongMs = 0;
 
 M5Canvas canvas(&M5Cardputer.Display);
 bool     haveCanvas  = false;
@@ -281,7 +284,8 @@ String letterDir() {
   return packRoot + "/" + curLetter;
 }
 // 图片按画风分子目录:<字母>/<A|B>/。音频(10-full.wav)/cues.txt 仍在 letterDir() 下,两风共享
-String styleDir() { return letterDir() + "/" + imgStyle; }
+String styleDir() { return letterDir() + "/" + (songStyle ? songStyle : imgStyle); }
+bool isSongCard() { return songCardPack && curLetter >= 'A' && curLetter <= 'Z' && imgCount > 0; }
 String baseName(const String& n) { int s = n.lastIndexOf('/'); return s >= 0 ? n.substring(s + 1) : n; }
 
 void setBright(uint8_t b) { if (b != curBright) { curBright = b; M5Cardputer.Display.setBrightness(b); } }
@@ -542,6 +546,7 @@ void resolvePack() {
 // 读当前包 pack.txt 第2行可选 "fps=N"(或纯数字)→ 设翻页速度;无则用默认。包自定义,固件不写死
 void loadPackFps() {                                 // 读 pack.txt:帧率 + 画风默认;NVS 覆盖优先
   frameMs = FRAME_MS_DEFAULT;
+  bool noIntro = false, holdLast = false;
   char packStyle = 'B';                              // 包默认扁平;包可用 style=A 声明像素
   File f = SD.open(packRoot + "/pack.txt");
   if (f && !f.isDirectory()) {
@@ -550,11 +555,16 @@ void loadPackFps() {                                 // 读 pack.txt:帧率 + �
       String l = f.readStringUntil('\n'); l.trim(); if (l.length() == 0) continue;
       if (l.startsWith("name")) continue;             // name-en=/name-zh= 多语言显示名,packDisplayName 读
       if (l.startsWith("style=")) { char s = l.charAt(6); packStyle = (s == 'A' || s == 'a') ? 'A' : 'B'; }
-      else { int eq = l.indexOf('='); int fps = (eq >= 0 ? l.substring(eq + 1) : l).toInt();  // fps=N 或裸数字
-             if (fps >= 1 && fps <= 60) frameMs = 1000 / fps; }
+      else if (l.startsWith("intro_ms=")) noIntro = l == "intro_ms=0";
+      else if (l.startsWith("finale=")) holdLast = l == "finale=hold_last";
+      else if (l.startsWith("fps=") || l.indexOf('=') < 0) {
+        int fps = l.substring(l.indexOf('=') + 1).toInt();   // fps=N 或裸数字
+        if (fps >= 1 && fps <= 60) frameMs = 1000 / fps;
+      }
     }
   }
   if (f) f.close();
+  songCardPack = noIntro && holdLast;
   uint8_t nv = prefs.getUChar("style", 0);           // 用户在设置里改过则用 NVS,否则用包默认
   imgStyle = (nv == 'A' || nv == 'B') ? (char)nv : packStyle;
 }
@@ -958,14 +968,42 @@ void drawVolume() {
     d.fillRect(x0 + i * (bw + gap), y, bw, h, i < on ? TFT_GREEN : 0x2104);
 }
 
+// 歌词卡的 cue 直接指定帧。倒序找当前最后一拍，播完/遮罩消失后也能补画，不必在待机反复读卡。
+void drawSongCard(uint32_t playMs) {
+  int word = 1, frame = -1;
+  for (int i = cueN - 1; i >= 0; --i) {
+    if (state != ST_IDLE && cueT[i] > playMs + CUE_LEAD) continue;
+    if (cueImg[i] < 1 || cueImg[i] > imgCount) continue;
+    word = cueImg[i];
+    if (animFx) frame = cueFrm[i];
+    break;
+  }
+  if (word == curImg && frame == curFrm) return;
+  curImg = word; curFrm = frame;
+  if (frame < 0 || !drawJpgFit(framePath(word, 1, frame), 0, 0, 240, 135)) drawImage(word);
+  if (state == ST_PAUSED) {
+    auto& d = M5Cardputer.Display;
+    d.fillRect(219, 5, 16, 18, TFT_BLACK);
+    d.fillRect(222, 8, 3, 12, TFT_WHITE); d.fillRect(229, 8, 3, 12, TFT_WHITE);
+  }
+}
+
 void updateDisplay() {
   uint32_t now = millis();
   if (now < volOverlayUntil) return;
-  if (state == ST_PAUSED || state == ST_SETTINGS) return;   // 菜单是静态画面,进/选时画一次
+  if ((state == ST_PAUSED && !isSongCard()) || state == ST_SETTINGS) return;
   if (state == ST_GAME) return;                             // 游戏画面事件驱动(gameDraw),此处不每帧重画
   if (nightMode) {                                          // 夜间模式:屏常黑只放音;Esc/Del 提示显示完自动熄
     if (hintUntil) { if (now < hintUntil) return; hintUntil = 0; }
     setBright(0); return;
+  }
+
+  if (isSongCard()) {                                     // 包含逐个模式的 cycleHold，保持到熄屏或切歌
+    uint32_t limit = (state == ST_PLAYING || state == ST_GAP) ? SCROFF_PLAY_MS : screenOffMs;
+    if (limit && now - lastInteract > limit) { setBright(0); return; }
+    if (volOverlayUntil) { volOverlayUntil = 0; curImg = -1; }  // 音量/提示覆盖了已画帧
+    drawSongCard(state == ST_PAUSED ? pausedSongMs : now - letterStart);
+    return;
   }
 
   if (state == ST_PLAYING || state == ST_GAP) {
@@ -1176,6 +1214,9 @@ void startLetter(char c) {
     state = ST_IDLE; curLetter = 0; idleSince = millis(); lastInteract = idleSince;
     return;
   }
+  songStyle = 0;
+  if (songCardPack && c >= 'A' && c <= 'Z' && !SD.exists(styleDir() + "/w1m00.jpg"))
+    songStyle = imgStyle == 'A' ? 'B' : 'A';
   imgCount = 0;   // 词数=有几个 w<n>m00(随包,与画风无关,但按当前 style 目录探测)
   for (int i = 1; i <= MAX_IMAGES; i++) {
     if (SD.exists(styleDir() + "/w" + String(i) + "m00.jpg")) imgCount = i; else break;
@@ -1203,6 +1244,7 @@ void startLetter(char c) {
     cf.close();
   }
   beginSegment();
+  if (isSongCard()) letterStart = millis();          // 扫目录、读 cue 和打开音频的耗时不计入歌词
 }
 
 // 把一块 PCM 的幅度并入 viz/重音状态
@@ -1309,8 +1351,17 @@ void pumpAudio() {
 
 void togglePause() {
   if (state == ST_PLAYING || state == ST_GAP) {
-    pausedFrom = state; M5Cardputer.Speaker.stop(0); state = ST_PAUSED; drawPaused();
+    pausedSongMs = millis() - letterStart;
+    pausedFrom = state; M5Cardputer.Speaker.stop(0); state = ST_PAUSED;
+    if (!isSongCard()) { drawPaused(); return; }
+    curImg = -1;
+    // stop 会丢弃已排队但未出声的 PCM。整曲单段 16bit 单声道 WAV 退回到暂停点，避免每次暂停都跳词。
+    if (pausedFrom == ST_PLAYING && segs.size() == 1 && !segIsMp3 && audioFile) {
+      uint64_t offset = (uint64_t)pausedSongMs * streamRate / 1000 * 2;
+      if (offset < dataBytes - dataRemaining && audioFile.seek(dataStart + offset)) dataRemaining = dataBytes - offset;
+    }
   } else if (state == ST_PAUSED) {
+    if (isSongCard()) { letterStart = millis() - pausedSongMs; curImg = -1; }
     if (pausedFrom == ST_GAP) { gapStart = millis(); state = ST_GAP; } else state = ST_PLAYING;
     lastFrame = 0;
   }

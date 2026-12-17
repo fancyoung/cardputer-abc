@@ -150,6 +150,27 @@ def main():
         s.warn(f'"恢复默认"里重置了 "{key}"', f'"{key}"' in reset_blk,
                "转手/送人前的恢复默认应清掉它(不清=残留上个用户的设置)")
 
+    # ---- 6. 歌词卡与普通教学包共用播放状态 ----------------------------------
+    # 少一个开关、切回老包、数字键都不能误入歌词卡。逐个模式的 cycleHold 会重画字母，
+    # 要在它之前接管末帧，且不可跳过夜间和超时熄屏。
+    loader = src.partition("void loadPackFps()")[2].partition("\n}")[0]
+    s.check("每次读包都以两个配置共同启用歌词卡",
+            all(t in loader for t in ('"intro_ms=0"', '"finale=hold_last"',
+                                      "bool noIntro = false", "holdLast = false",
+                                      "songCardPack = noIntro && holdLast")))
+    display = src.partition("void updateDisplay()")[2].partition("\n}")[0]
+    s.check("歌词卡尊重夜间和熄屏，优先于写字开场、逐个候命与合影",
+            0 <= display.find("if (nightMode)") < display.find("drawSongCard(")
+            < display.find("playMs < INTRO_MS") < display.find("if (cycleHold)")
+            and "SCROFF_PLAY_MS : screenOffMs" in display
+            and "songCardPack && curLetter >= 'A' && curLetter <= 'Z'" in src)
+    card = src.partition("void drawSongCard(")[2].partition("\n}")[0]
+    s.check("歌词卡按 cue 踩拍、播完取末帧、关动效显示静态图",
+            all(t in card for t in ("CUE_LEAD", "ST_IDLE", "animFx", "drawImage(")))
+    s.check("歌词卡在暂停和全屏提示后能恢复",
+            "letterStart = millis() - pausedSongMs" in src
+            and re.search(r"if \(volOverlayUntil\)\s*\{[^}]*curImg = -1", display) is not None)
+
     s.done()
 
 
