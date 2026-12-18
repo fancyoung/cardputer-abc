@@ -2,7 +2,7 @@
 
 All notable changes to the Cardputer-ABC firmware.
 
-## Unreleased
+## v1.4.0 — 2026-12-18
 
 ### Added
 - [Block ABC](docs/block-abc.md) renders 78 original voxel models, bilingual captions, and lyric actions from the 26 us-kid songs. The tools export ADV, Zero, Tab5 and Faces image sets, an offline player, and 720p videos.
