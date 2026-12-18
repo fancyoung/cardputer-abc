@@ -2272,7 +2272,9 @@ void setup() {
   Serial.begin(115200);
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
-  M5Cardputer.Display.setRotation(1);
+  // 不写死 setRotation(1):M5GFX 0.2.x 是 offset_rotation=0 + 初始 1,0.3.0 改成 offset_rotation=1 + 初始 0,
+  // 两版默认都已是横屏;0.3.0 上再设 1 会叠成 2 = 竖屏。只在万一默认竖着时补转
+  if (M5Cardputer.Display.width() < M5Cardputer.Display.height()) M5Cardputer.Display.setRotation(1);
   prefs.begin("abc", false);                          // NVS 提前:开机即判夜间模式 / U 盘模式
   bootCount = prefs.getUInt("bootn", 0) + 1; prefs.putUInt("bootn", bootCount);   // 开机计数,日志按 boot 分组
   nightMode = prefs.getBool("night", false);
