@@ -2271,6 +2271,9 @@ void pollNtp() {                                      // 非阻塞:连上→conf
 void setup() {
   Serial.begin(115200);
   auto cfg = M5.config();
+  // M5GFX 0.3.0 认 ADV 要求键盘芯片 TCA8418(I2C 0x34)应答,5 次没应答就退回初代 Cardputer
+  // → 键盘走 GPIO 矩阵读法,整机按键失灵。本固件只给 ADV,退路指定成 ADV
+  cfg.fallback_board = m5::board_t::board_M5CardputerADV;
   M5Cardputer.begin(cfg, true);
   // 不写死 setRotation(1):M5GFX 0.2.x 是 offset_rotation=0 + 初始 1,0.3.0 改成 offset_rotation=1 + 初始 0,
   // 两版默认都已是横屏;0.3.0 上再设 1 会叠成 2 = 竖屏。只在万一默认竖着时补转

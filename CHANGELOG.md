@@ -10,6 +10,7 @@ All notable changes to the Cardputer-ABC firmware.
 
 ### Fixed
 - **Screen came up in portrait (rotated 90°) when built against M5GFX 0.3.0.** 0.3.0 moved the Cardputer panel's landscape orientation into `offset_rotation=1` (initial rotation 0), so the firmware's hard-coded `setRotation(1)` stacked to rotation 2. Setup now keeps the library default and only rotates if the screen reports portrait, which works on both 0.2.x and 0.3.0.
+- **Keyboard could go dead if M5GFX 0.3.0 misdetected the board.** 0.3.0 only accepts ADV when the TCA8418 keyboard controller ACKs on I2C 0x34; after five unanswered tries it falls back to the original Cardputer, whose GPIO-matrix keyboard reader does nothing on ADV. Setup now sets `fallback_board` to ADV.
 - **High-resolution word images were cropped to their top-left corner.** Full-screen images (word image, flip frames, pinned effect frame, game-mode prompt image) were drawn at native size at (0,0), so anything larger than 240×135 was clipped; the finale grid hard-coded a 0.48 scale that only fit 240×135 sources. All of them now go through `drawJpgFit()` — contain-fit into the target box, centered. Sources ≥2× the screen are downsampled in the DCT domain by TJpgDec, but decoding still scales with file size, so 240×135 assets remain the fastest for flip animation.
 
 ## v1.3.1 — 2026-07-19
